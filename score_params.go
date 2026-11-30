@@ -185,7 +185,7 @@ func (p *PeerScoreParams) validate() error {
 		}
 	}
 
-	// check that we have an app specific score; the weight can be anything (but expected positive)
+	// check that we have an app specific score; the score itself may be negative
 	if p.AppSpecificScore == nil {
 		if p.SkipAtomicValidation {
 			p.AppSpecificScore = func(p peer.ID) float64 {
@@ -193,6 +193,13 @@ func (p *PeerScoreParams) validate() error {
 			}
 		} else {
 			return fmt.Errorf("missing application specific score function")
+		}
+	}
+
+	if !p.SkipAtomicValidation || p.AppSpecificWeight != 0 {
+		// check that the app specific weight is positive (or 0 to disable)
+		if p.AppSpecificWeight < 0 || isInvalidNumber(p.AppSpecificWeight) {
+			return fmt.Errorf("invalid AppSpecificWeight; must be positive (or 0 to disable) and a valid number")
 		}
 	}
 
