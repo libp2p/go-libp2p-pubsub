@@ -588,6 +588,20 @@ func testPeerScoreParamsValidationWithInvalidParams(t *testing.T, skipAtomicVali
 	}).validate() == nil {
 		t.Fatal("expected validation failure")
 	}
+
+	// AppSpecificWeight must be positive (or 0) and a valid number
+	for _, weight := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if (&PeerScoreParams{
+			SkipAtomicValidation: skipAtomicValidation,
+			TopicScoreCap:        1,
+			AppSpecificScore:     appScore,
+			AppSpecificWeight:    weight,
+			DecayInterval:        time.Second,
+			DecayToZero:          0.01,
+		}).validate() == nil {
+			t.Fatalf("expected validation failure for AppSpecificWeight %v", weight)
+		}
+	}
 }
 
 func TestPeerScoreParamsValidation_ValidParams_AtomicValidation(t *testing.T) {
