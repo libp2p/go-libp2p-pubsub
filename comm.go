@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"slices"
 	"time"
 
 	pool "github.com/libp2p/go-buffer-pool"
@@ -249,11 +250,16 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 	select {
 	case rpc := <-firstMessage:
 		if proto.Size(&rpc.RPC) > 0 {
-			err := writeRpc(rpc)
-			if err != nil {
-				s.Reset()
-				p.logger.Debug("error writing message to peer", "peer", s.Conn().RemotePeer(), "err", err)
-				return
+			for i, r := range splitHelloSubscriptions(rpc, p.maxOutboundSubscriptionsPerRPC) {
+				if i > 0 && ctx.Err() != nil {
+					s.Reset()
+					return
+				}
+				if err := writeRpc(r); err != nil {
+					s.Reset()
+					p.logger.Debug("error writing message to peer", "peer", s.Conn().RemotePeer(), "err", err)
+					return
+				}
 			}
 		}
 	case <-ctx.Done():
@@ -308,4 +314,18 @@ func rpcWithControl(msgs []*pb.Message,
 			},
 		},
 	}
+}
+
+// splitHelloSubscriptions splits hello into RPCs of at most limit subscriptions; 0 means no limit.
+func splitHelloSubscriptions(hello *RPC, limit int) []*RPC {
+	subs := hello.Subscriptions
+	if limit == 0 || len(subs) <= limit {
+		return []*RPC{hello}
+	}
+	hello.Subscriptions = subs[:limit:limit]
+	rpcs := []*RPC{hello}
+	for chunk := range slices.Chunk(subs[limit:], limit) {
+		rpcs = append(rpcs, rpcWithSubs(chunk...))
+	}
+	return rpcs
 }
