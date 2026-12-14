@@ -180,6 +180,47 @@ func TestSubscriptionChangesWithinOneRPC(t *testing.T) {
 	if got := peerTopics(ps, pid); !slices.Equal(got, []string{"x", "y"}) {
 		t.Fatalf("after replacing both topics: %v", got)
 	}
+
+	// A topic keeps the place of its first mention: with room for one, m is
+	// kept although its last entry comes after n.
+	ps.handleIncomingRPC(&RPC{from: pid, RPC: pb.RPC{Subscriptions: []*pb.RPC_SubOpts{
+		subOpt("x", false), subOpt("m", true), subOpt("n", true), subOpt("m", true),
+	}}})
+	if got := peerTopics(ps, pid); !slices.Equal(got, []string{"m", "y"}) {
+		t.Fatalf("after one topic made room: %v", got)
+	}
+}
+
+// Messages in an RPC are still processed when its subscriptions are ignored.
+func TestMessagesProcessedWhenSubscriptionsIgnored(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	hosts := getDefaultHosts(t, 2)
+	ps := getPubsub(ctx, hosts[0], WithMaxSubscriptionsPerPeer(1), WithMessageSignaturePolicy(StrictNoSign))
+	sub, err := ps.Subscribe("news")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := hosts[1].ID()
+	topic := "news"
+	done := make(chan []string)
+	ps.eval <- func() {
+		ps.handleIncomingRPC(&RPC{from: from, RPC: pb.RPC{
+			Subscriptions: []*pb.RPC_SubOpts{subOpt("a", true), subOpt("b", true)},
+			Publish:       []*pb.Message{{Topic: &topic, Data: []byte("hello")}},
+		}})
+		done <- peerTopics(ps, from)
+	}
+	if got := <-done; !slices.Equal(got, []string{"a"}) {
+		t.Fatalf("tracked %v, want [a]", got)
+	}
+	msg, err := sub.Next(ctx)
+	if err != nil {
+		t.Fatalf("message in an RPC with an ignored subscription was not delivered: %v", err)
+	}
+	if string(msg.Data) != "hello" {
+		t.Fatalf("got %q", msg.Data)
+	}
 }
 
 // A subscription to a topic the peer already has is applied at the limit, and
