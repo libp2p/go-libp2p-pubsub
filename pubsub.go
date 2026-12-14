@@ -1570,21 +1570,27 @@ func (p *PubSub) notifyLeave(topic string, pid peer.ID) {
 }
 
 // subscriptionChanges returns the last entry for each topic in subs, with the
-// unsubscribes first. The last entry for a topic decides whether the peer ends
-// up subscribed to it, and applying the unsubscribes first lets a peer at its
-// subscription limit replace topics within one RPC.
+// unsubscribes first, in the order the topics are first mentioned. The last
+// entry for a topic decides whether the peer ends up subscribed to it, and
+// applying the unsubscribes first lets a peer at its subscription limit replace
+// topics within one RPC.
 func subscriptionChanges(subs []*pb.RPC_SubOpts) []*pb.RPC_SubOpts {
 	if len(subs) < 2 {
 		return subs
 	}
-	last := make(map[string]int, len(subs))
-	for i, s := range subs {
-		last[s.GetTopicid()] = i
+	last := make(map[string]*pb.RPC_SubOpts, len(subs))
+	topics := make([]string, 0, len(subs)) // in order of first mention
+	for _, s := range subs {
+		t := s.GetTopicid()
+		if _, ok := last[t]; !ok {
+			topics = append(topics, t)
+		}
+		last[t] = s
 	}
-	out := make([]*pb.RPC_SubOpts, 0, len(last))
+	out := make([]*pb.RPC_SubOpts, 0, len(topics))
 	for _, subscribe := range []bool{false, true} {
-		for i, s := range subs {
-			if last[s.GetTopicid()] == i && s.GetSubscribe() == subscribe {
+		for _, t := range topics {
+			if s := last[t]; s.GetSubscribe() == subscribe {
 				out = append(out, s)
 			}
 		}
