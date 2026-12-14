@@ -89,6 +89,9 @@ type PubSub struct {
 	// topics.
 	maxMessageSize int
 
+	// maxOutboundSubscriptionsPerRPC limits the subscriptions in each RPC of the hello packet; 0 means no limit.
+	maxOutboundSubscriptionsPerRPC int
+
 	// maxControlMessageSize is the maximum size for control messages.
 	maxControlMessageSize int
 
@@ -907,6 +910,20 @@ func WithRPCLogger(logger *slog.Logger) Option {
 func WithMaxMessageSize(maxMessageSize int) Option {
 	return func(ps *PubSub) error {
 		ps.maxMessageSize = maxMessageSize
+		return nil
+	}
+}
+
+// WithMaxOutboundSubscriptionsPerRPC sets the maximum number of subscriptions in an RPC of the hello
+// packet sent to a new peer. A larger hello is split into several RPCs; the first keeps all other
+// fields of the hello. The default, 0, sends one RPC regardless of the number of subscriptions.
+// Set it when peers ignore the subscriptions of an RPC that carries more than their limit.
+func WithMaxOutboundSubscriptionsPerRPC(n int) Option {
+	return func(ps *PubSub) error {
+		if n < 0 {
+			return errors.New("max outbound subscriptions per RPC must not be negative")
+		}
+		ps.maxOutboundSubscriptionsPerRPC = n
 		return nil
 	}
 }
