@@ -1601,16 +1601,19 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 	if p.maxSubscriptionsPerPeer > 0 {
 		subs = subscriptionChanges(subs)
 	}
+	var tooLong, overLimit int
 	for _, subopt := range subs {
 		t := subopt.GetTopicid()
 
 		if subopt.GetSubscribe() {
 			if p.maxTopicLength > 0 && len(t) > p.maxTopicLength {
+				tooLong++
 				continue
 			}
 			tmap, topicExists := p.topics[t]
 			_, seenBefore := tmap[rpc.from]
 			if !seenBefore && p.maxSubscriptionsPerPeer > 0 && p.peerSubCounts[rpc.from] >= p.maxSubscriptionsPerPeer {
+				overLimit++
 				continue
 			}
 			if !topicExists {
@@ -1649,6 +1652,11 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 				p.notifyLeave(t, rpc.from)
 			}
 		}
+	}
+	if tooLong+overLimit > 0 {
+		p.logger.Debug("ignored subscriptions from peer", "peer", rpc.from,
+			"overTopicLimit", overLimit, "maxSubscriptionsPerPeer", p.maxSubscriptionsPerPeer,
+			"overLengthLimit", tooLong, "maxTopicLength", p.maxTopicLength)
 	}
 
 	// ask the router to vet the peer before commiting any processing resources
@@ -1902,6 +1910,11 @@ func (p *PubSub) Join(topic string, opts ...TopicOpt) (*Topic, error) {
 func (p *PubSub) tryJoin(topic string, opts ...TopicOpt) (*Topic, bool, error) {
 	if p.subFilter != nil && !p.subFilter.CanSubscribe(topic) {
 		return nil, false, fmt.Errorf("topic is not allowed by the subscription filter")
+	}
+
+	if p.maxTopicLength > 0 && len(topic) > p.maxTopicLength {
+		p.logger.Warn("joining a topic longer than the topic length limit: remote subscriptions to it are ignored, so no peers will be known for it",
+			"topicLength", len(topic), "maxTopicLength", p.maxTopicLength)
 	}
 
 	t := &Topic{
