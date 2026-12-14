@@ -954,9 +954,20 @@ func WithMaxControlMessageSize(maxControlMessageSize int) Option {
 }
 
 // WithMaxSubscriptionsPerPeer sets the maximum number of distinct topics tracked for one peer.
-// Subscriptions beyond the limit are ignored. Without this option the limit is
-// DefaultMaxSubscriptionsPerPeer when no subscription filter is set, and disabled
-// otherwise. Set the limit to zero to disable it.
+// Without this option the limit is DefaultMaxSubscriptionsPerPeer when no
+// subscription filter is set, and disabled otherwise. Set the limit to zero to
+// disable it.
+//
+// Subscriptions beyond the limit are ignored and the rest of the RPC is
+// processed as usual. This node then doesn't know that the peer is subscribed
+// to the ignored topics, so it doesn't send the peer messages for them; the
+// peer is not told. An ignored subscription is not picked up later when the
+// peer unsubscribes from other topics: the peer has to announce it again.
+//
+// Within one RPC only the last entry for a topic counts, and unsubscribes are
+// applied before subscribes, so a peer at the limit can replace a topic in a
+// single RPC. An unsubscribe doesn't make room for a subscription that an
+// earlier RPC already had ignored.
 func WithMaxSubscriptionsPerPeer(maxSubscriptionsPerPeer int) Option {
 	return func(ps *PubSub) error {
 		if maxSubscriptionsPerPeer < 0 {
@@ -968,9 +979,14 @@ func WithMaxSubscriptionsPerPeer(maxSubscriptionsPerPeer int) Option {
 }
 
 // WithMaxTopicLength sets the maximum topic name length, in bytes, accepted in a
-// peer's subscription. Longer subscriptions are ignored. Without this option the
-// limit is DefaultMaxTopicLength when no subscription filter is set, and disabled
+// peer's subscription. Longer subscriptions are ignored and don't count towards
+// the limit of WithMaxSubscriptionsPerPeer. Without this option the limit is
+// DefaultMaxTopicLength when no subscription filter is set, and disabled
 // otherwise. Set the limit to zero to disable it.
+//
+// Only remote subscriptions are checked. Joining a longer topic locally works,
+// but this node ignores every remote subscription to it and so never learns
+// which peers are subscribed. A warning is logged when that happens.
 func WithMaxTopicLength(maxTopicLength int) Option {
 	return func(ps *PubSub) error {
 		if maxTopicLength < 0 {
