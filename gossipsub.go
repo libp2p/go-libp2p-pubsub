@@ -301,6 +301,7 @@ func DefaultGossipSubRouter(h host.Host) *GossipSubRouter {
 		gossip:          make(map[peer.ID][]*pb.ControlIHave),
 		control:         make(map[peer.ID]*pb.ControlMessage),
 		backoff:         make(map[string]map[peer.ID]time.Time),
+		staleBackoff:    make(map[string]map[peer.ID]struct{}),
 		peerhave:        make(map[peer.ID]int),
 		peerdontwant:    make(map[peer.ID]int),
 		unwanted:        make(map[peer.ID]map[checksum]int),
@@ -606,6 +607,8 @@ type GossipSubRouter struct {
 	backoff      map[string]map[peer.ID]time.Time // prune backoff
 	connect      chan connectInfo                 // px connection requests
 	cab          peerstore.AddrBook
+	// backoffs recorded before the peer's current outbound stream, or while it was disconnected; a GRAFT inside one is refused without penalty
+	staleBackoff map[string]map[peer.ID]struct{}
 
 	protos  []protocol.ID
 	feature GossipSubFeatureTest
@@ -802,6 +805,11 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 		gs.extensions.OnClosedOutboundStream(p)
 	}
 	delete(gs.peers, p)
+	for topic, backoff := range gs.backoff {
+		if _, ok := backoff[p]; ok {
+			gs.markStaleBackoff(topic, p)
+		}
+	}
 	for _, peers := range gs.mesh {
 		delete(peers, p)
 	}
@@ -1100,15 +1108,17 @@ func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		expire, backoff := gs.backoff[topic][p]
 		if backoff && now.Before(expire) {
 			gs.logger.Debug("GRAFT: ignoring backed off peer", "peer", p)
-			// add behavioural penalty
-			gs.score.AddPenalty(p, 1)
 			// no PX
 			doPX = false
-			// check the flood cutoff -- is the GRAFT coming too fast?
-			floodCutoff := expire.Add(gs.params.GraftFloodThreshold - gs.params.PruneBackoff)
-			if now.Before(floodCutoff) {
-				// extra penalty
+			if _, stale := gs.staleBackoff[topic][p]; !stale {
+				// add behavioural penalty
 				gs.score.AddPenalty(p, 1)
+				// check the flood cutoff -- is the GRAFT coming too fast?
+				floodCutoff := expire.Add(gs.params.GraftFloodThreshold - gs.params.PruneBackoff)
+				if now.Before(floodCutoff) {
+					// extra penalty
+					gs.score.AddPenalty(p, 1)
+				}
 			}
 			// refresh the backoff
 			gs.addBackoff(p, topic, false)
@@ -1244,6 +1254,28 @@ func (gs *GossipSubRouter) doAddBackoff(p peer.ID, topic string, interval time.D
 	expire := time.Now().Add(interval)
 	if backoff[p].Before(expire) {
 		backoff[p] = expire
+	}
+	if _, ok := gs.peers[p]; ok || gs.p.host.Network().Connectedness(p) == network.Connected {
+		gs.clearStaleBackoff(topic, p)
+	} else {
+		gs.markStaleBackoff(topic, p)
+	}
+}
+
+func (gs *GossipSubRouter) markStaleBackoff(topic string, p peer.ID) {
+	stale, ok := gs.staleBackoff[topic]
+	if !ok {
+		stale = make(map[peer.ID]struct{})
+		gs.staleBackoff[topic] = stale
+	}
+	stale[p] = struct{}{}
+}
+
+func (gs *GossipSubRouter) clearStaleBackoff(topic string, p peer.ID) {
+	stale := gs.staleBackoff[topic]
+	delete(stale, p)
+	if len(stale) == 0 {
+		delete(gs.staleBackoff, topic)
 	}
 }
 
@@ -1965,6 +1997,7 @@ func (gs *GossipSubRouter) clearBackoff() {
 			// https://github.com/libp2p/specs/pull/289
 			if expire.Add(2 * GossipSubHeartbeatInterval).Before(now) {
 				delete(backoff, p)
+				gs.clearStaleBackoff(topic, p)
 			}
 		}
 		if len(backoff) == 0 {
