@@ -165,6 +165,8 @@ type PubSub struct {
 
 	// topics tracks which topics each of our peers are subscribed to
 	topics map[string]map[peer.ID]peerTopicState
+	// joinSeq numbers joined topics in order, for the hello packet.
+	joinSeq uint64
 	// peerSubCounts tracks the number of distinct topic memberships in topics per peer.
 	peerSubCounts map[peer.ID]int
 
@@ -968,6 +970,10 @@ func WithMaxControlMessageSize(maxControlMessageSize int) Option {
 // applied before subscribes, so a peer at the limit can replace a topic in a
 // single RPC. An unsubscribe doesn't make room for a subscription that an
 // earlier RPC already had ignored.
+//
+// A node announces its topics to a new peer in the order it joined them, so a
+// peer with a lower limit keeps the topics this node joined first. Join the
+// topics that matter most first.
 func WithMaxSubscriptionsPerPeer(maxSubscriptionsPerPeer int) Option {
 	return func(ps *PubSub) error {
 		if maxSubscriptionsPerPeer < 0 {
@@ -1271,6 +1277,8 @@ func (p *PubSub) handleAddTopic(req *addTopicReq) {
 		return
 	}
 
+	p.joinSeq++
+	topic.joinSeq = p.joinSeq
 	p.myTopics[topicID] = topic
 	req.resp <- topic
 }

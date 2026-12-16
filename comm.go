@@ -1,9 +1,13 @@
 package pubsub
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
+	"slices"
+	"strings"
 	"time"
 
 	pool "github.com/libp2p/go-buffer-pool"
@@ -35,7 +39,26 @@ func (p *PubSub) getHelloPacket() *RPC {
 		subscriptions[t] = true
 	}
 
+	// Announce topics in the order they were joined, so a peer that keeps
+	// only some of them keeps the same ones on every connection.
+	topics := make([]string, 0, len(subscriptions))
 	for t := range subscriptions {
+		topics = append(topics, t)
+	}
+	seq := func(t string) uint64 {
+		if ts, ok := p.myTopics[t]; ok {
+			return ts.joinSeq
+		}
+		return math.MaxUint64
+	}
+	slices.SortFunc(topics, func(a, b string) int {
+		if c := cmp.Compare(seq(a), seq(b)); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+
+	for _, t := range topics {
 		var requestPartial, supportsPartialMessages bool
 		if ts, ok := p.myTopics[t]; ok {
 			requestPartial = ts.requestPartialMessages
