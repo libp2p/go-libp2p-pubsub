@@ -1138,3 +1138,29 @@ func setIPsForPeer(t *testing.T, ps *peerScore, p peer.ID, ips ...string) {
 	}
 	pstats.ips = ips
 }
+
+func TestScoreTimeInMeshZeroQuantumSkipAtomicValidation(t *testing.T) {
+	topic := "mytopic"
+	topicParams := &TopicScoreParams{
+		SkipAtomicValidation: true,
+		TopicWeight:          1,
+	}
+	params := &PeerScoreParams{
+		SkipAtomicValidation: true,
+		Topics: map[string]*TopicScoreParams{
+			topic: topicParams,
+		},
+	}
+	if err := params.validate(); err != nil {
+		t.Fatalf("expected params to pass validation with SkipAtomicValidation, got: %v", err)
+	}
+
+	peerA := peer.ID("A")
+	ps := newPeerScore(params, slog.Default())
+	ps.OnNewOutboundStream(peerA, "myproto")
+	ps.Graft(peerA, topic)
+
+	if got := ps.Score(peerA); got != 0 {
+		t.Fatalf("expected score 0 when P1 is disabled, got %f", got)
+	}
+}
