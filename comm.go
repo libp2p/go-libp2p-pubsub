@@ -58,17 +58,23 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 	sentNewStream := false
 
 	defer func() {
+		// Queue the close event before deregistering, so a later stream from
+		// this peer either waits on done or queues its events after it.
+		if sentNewStream {
+			select {
+			case p.incoming <- incomingUnion{kind: incomingKindClosedStream, s: s}:
+			case <-p.ctx.Done():
+			}
+		}
+
 		p.inboundStreamsMx.Lock()
 		if p.inboundStreams[peer].s == s {
 			delete(p.inboundStreams, peer)
 		}
 		p.inboundStreamsMx.Unlock()
 
-		if sentNewStream {
-			select {
-			case p.incoming <- incomingUnion{kind: incomingKindClosedStream, s: s}:
-			case <-p.ctx.Done():
-			}
+		if p.testHookInboundDeregistered != nil {
+			p.testHookInboundDeregistered()
 		}
 
 		close(done)
@@ -85,6 +91,7 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 		select {
 		case <-prev.done:
 		case <-p.ctx.Done():
+			s.Reset()
 			return
 		}
 	}
