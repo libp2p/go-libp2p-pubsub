@@ -31,6 +31,10 @@ const (
 	DefaultMaxMessageSize = 1 << 20
 	// DefaultMaxControlMessageSize is 512KiB.
 	DefaultMaxControlMessageSize = 512 << 10
+	// DefaultMaxSubscriptionsPerPeer bounds the distinct topics tracked for one peer.
+	DefaultMaxSubscriptionsPerPeer = 100
+	// DefaultMaxTopicLength bounds the topic name length accepted in a peer's subscription.
+	DefaultMaxTopicLength = 1024
 )
 
 var (
@@ -91,6 +95,14 @@ type PubSub struct {
 
 	// maxControlMessageSize is the maximum size for control messages.
 	maxControlMessageSize int
+
+	// maxSubscriptionsPerPeer bounds the topics tracked for each remote peer.
+	// A value of zero disables the bound.
+	maxSubscriptionsPerPeer int
+
+	// maxTopicLength bounds the topic name length accepted in incoming
+	// subscriptions. A value of zero disables the bound.
+	maxTopicLength int
 
 	// size of the outbound message channel that we maintain for each peer
 	peerOutboundQueueSize int
@@ -153,6 +165,10 @@ type PubSub struct {
 
 	// topics tracks which topics each of our peers are subscribed to
 	topics map[string]map[peer.ID]peerTopicState
+	// joinSeq numbers joined topics in order, for the hello packet.
+	joinSeq uint64
+	// peerSubCounts tracks the number of distinct topic memberships in topics per peer.
+	peerSubCounts map[peer.ID]int
 
 	// sendMsg handles messages that have been validated
 	sendMsg chan *Message
@@ -617,58 +633,77 @@ func NewPubSub(ctx context.Context, h host.Host, rt PubSubRouter, opts ...Option
 	log := gologshim.Logger("pubsub").With(slog.Attr{Key: "id", Value: slog.StringValue(h.ID().String())})
 
 	ps := &PubSub{
-		host:                  h,
-		ctx:                   ctx,
-		rt:                    rt,
-		logger:                log,
-		val:                   newValidation(),
-		peerFilter:            DefaultPeerFilter,
-		disc:                  &discover{},
-		maxMessageSize:        DefaultMaxMessageSize,
-		maxControlMessageSize: DefaultMaxControlMessageSize,
-		peerOutboundQueueSize: 32,
-		signID:                h.ID(),
-		signKey:               nil,
-		signPolicy:            StrictSign,
-		incoming:              make(chan incomingUnion, 32),
-		newPeers:              make(chan struct{}, 1),
-		newPeersPend:          make(map[peer.ID]struct{}),
-		newPeerStream:         make(chan peerOutgoingStream),
-		newPeerError:          make(chan peer.ID),
-		peerDead:              make(chan struct{}, 1),
-		peerDeadPend:          make(map[peer.ID]struct{}),
-		deadPeerBackoff:       newBackoff(ctx, 1000, BackoffCleanupInterval, MaxBackoffAttempts),
-		cancelCh:              make(chan *Subscription),
-		getPeers:              make(chan *listPeerReq),
-		addSub:                make(chan *addSubReq),
-		addRelay:              make(chan *addRelayReq),
-		rmRelay:               make(chan string),
-		addTopic:              make(chan *addTopicReq),
-		rmTopic:               make(chan *rmTopicReq),
-		getTopics:             make(chan *topicReq),
-		sendMsg:               make(chan *Message, 32),
-		sendMessageBatch:      make(chan messageBatchAndPublishOptions, 1),
-		addVal:                make(chan *addValReq),
-		rmVal:                 make(chan *rmValReq),
-		eval:                  make(chan func()),
-		myTopics:              make(map[string]*Topic),
-		mySubs:                make(map[string]map[*Subscription]struct{}),
-		myRelays:              make(map[string]int),
-		topics:                make(map[string]map[peer.ID]peerTopicState),
-		peers:                 make(map[peer.ID]*rpcQueue),
-		inboundStreams:        make(map[peer.ID]inboundHandler),
-		blacklist:             NewMapBlacklist(),
-		blacklistPeer:         make(chan peer.ID),
-		seenMsgTTL:            TimeCacheDuration,
-		seenMsgStrategy:       TimeCacheStrategy,
-		idGen:                 newMsgIdGenerator(),
-		counter:               uint64(time.Now().UnixNano()),
+		host:                    h,
+		ctx:                     ctx,
+		rt:                      rt,
+		logger:                  log,
+		val:                     newValidation(),
+		peerFilter:              DefaultPeerFilter,
+		disc:                    &discover{},
+		maxMessageSize:          DefaultMaxMessageSize,
+		maxControlMessageSize:   DefaultMaxControlMessageSize,
+		maxSubscriptionsPerPeer: -1, // unset; resolved after options
+		maxTopicLength:          -1, // unset; resolved after options
+		peerOutboundQueueSize:   32,
+		signID:                  h.ID(),
+		signKey:                 nil,
+		signPolicy:              StrictSign,
+		incoming:                make(chan incomingUnion, 32),
+		newPeers:                make(chan struct{}, 1),
+		newPeersPend:            make(map[peer.ID]struct{}),
+		newPeerStream:           make(chan peerOutgoingStream),
+		newPeerError:            make(chan peer.ID),
+		peerDead:                make(chan struct{}, 1),
+		peerDeadPend:            make(map[peer.ID]struct{}),
+		deadPeerBackoff:         newBackoff(ctx, 1000, BackoffCleanupInterval, MaxBackoffAttempts),
+		cancelCh:                make(chan *Subscription),
+		getPeers:                make(chan *listPeerReq),
+		addSub:                  make(chan *addSubReq),
+		addRelay:                make(chan *addRelayReq),
+		rmRelay:                 make(chan string),
+		addTopic:                make(chan *addTopicReq),
+		rmTopic:                 make(chan *rmTopicReq),
+		getTopics:               make(chan *topicReq),
+		sendMsg:                 make(chan *Message, 32),
+		sendMessageBatch:        make(chan messageBatchAndPublishOptions, 1),
+		addVal:                  make(chan *addValReq),
+		rmVal:                   make(chan *rmValReq),
+		eval:                    make(chan func()),
+		myTopics:                make(map[string]*Topic),
+		mySubs:                  make(map[string]map[*Subscription]struct{}),
+		myRelays:                make(map[string]int),
+		topics:                  make(map[string]map[peer.ID]peerTopicState),
+		peerSubCounts:           make(map[peer.ID]int),
+		peers:                   make(map[peer.ID]*rpcQueue),
+		inboundStreams:          make(map[peer.ID]inboundHandler),
+		blacklist:               NewMapBlacklist(),
+		blacklistPeer:           make(chan peer.ID),
+		seenMsgTTL:              TimeCacheDuration,
+		seenMsgStrategy:         TimeCacheStrategy,
+		idGen:                   newMsgIdGenerator(),
+		counter:                 uint64(time.Now().UnixNano()),
 	}
 
 	for _, opt := range opts {
 		err := opt(ps)
 		if err != nil {
 			return nil, err
+		}
+	}
+
+	// The default caps only protect nodes without a subscription filter. A node
+	// with a filter already chose its topic set (Ethereum PeerDAS peers can
+	// legitimately exceed 100), so it gets caps only via the explicit options.
+	if ps.maxSubscriptionsPerPeer < 0 {
+		ps.maxSubscriptionsPerPeer = 0
+		if ps.subFilter == nil {
+			ps.maxSubscriptionsPerPeer = DefaultMaxSubscriptionsPerPeer
+		}
+	}
+	if ps.maxTopicLength < 0 {
+		ps.maxTopicLength = 0
+		if ps.subFilter == nil {
+			ps.maxTopicLength = DefaultMaxTopicLength
 		}
 	}
 
@@ -917,6 +952,54 @@ func WithMaxControlMessageSize(maxControlMessageSize int) Option {
 	}
 }
 
+// WithMaxSubscriptionsPerPeer sets the maximum number of distinct topics tracked for one peer.
+// Without this option the limit is DefaultMaxSubscriptionsPerPeer when no
+// subscription filter is set, and disabled otherwise. Set the limit to zero to
+// disable it.
+//
+// Subscriptions beyond the limit are ignored and the rest of the RPC is
+// processed as usual. This node then doesn't know that the peer is subscribed
+// to the ignored topics, so it doesn't send the peer messages for them; the
+// peer is not told. An ignored subscription is not picked up later when the
+// peer unsubscribes from other topics: the peer has to announce it again.
+//
+// Within one RPC only the last entry for a topic counts, and unsubscribes are
+// applied before subscribes, so a peer at the limit can replace a topic in a
+// single RPC. An unsubscribe doesn't make room for a subscription that an
+// earlier RPC already had ignored.
+//
+// A node announces its topics to a new peer in the order it joined them, so a
+// peer with a lower limit keeps the topics this node joined first. Join the
+// topics that matter most first.
+func WithMaxSubscriptionsPerPeer(maxSubscriptionsPerPeer int) Option {
+	return func(ps *PubSub) error {
+		if maxSubscriptionsPerPeer < 0 {
+			return fmt.Errorf("maximum subscriptions per peer must be non-negative: %d", maxSubscriptionsPerPeer)
+		}
+		ps.maxSubscriptionsPerPeer = maxSubscriptionsPerPeer
+		return nil
+	}
+}
+
+// WithMaxTopicLength sets the maximum topic name length, in bytes, accepted in a
+// peer's subscription. Longer subscriptions are ignored and don't count towards
+// the limit of WithMaxSubscriptionsPerPeer. Without this option the limit is
+// DefaultMaxTopicLength when no subscription filter is set, and disabled
+// otherwise. Set the limit to zero to disable it.
+//
+// Only remote subscriptions are checked. Joining a longer topic locally works,
+// but this node ignores every remote subscription to it and so never learns
+// which peers are subscribed. A warning is logged when that happens.
+func WithMaxTopicLength(maxTopicLength int) Option {
+	return func(ps *PubSub) error {
+		if maxTopicLength < 0 {
+			return fmt.Errorf("maximum topic length must be non-negative: %d", maxTopicLength)
+		}
+		ps.maxTopicLength = maxTopicLength
+		return nil
+	}
+}
+
 // WithProtocolMatchFn sets a custom matching function for protocol selection to
 // be used by the protocol handler on the Host's Mux. Should be combined with
 // WithGossipSubProtocols feature function for checking if certain protocol features
@@ -1135,6 +1218,7 @@ func (p *PubSub) clearPeerFromTopicsState(pid peer.ID) {
 			p.notifyLeave(t, pid)
 		}
 	}
+	delete(p.peerSubCounts, pid)
 }
 
 func (p *PubSub) handleDeadPeers() {
@@ -1190,6 +1274,8 @@ func (p *PubSub) handleAddTopic(req *addTopicReq) {
 		return
 	}
 
+	p.joinSeq++
+	topic.joinSeq = p.joinSeq
 	p.myTopics[topicID] = topic
 	req.resp <- topic
 }
@@ -1488,6 +1574,35 @@ func (p *PubSub) notifyLeave(topic string, pid peer.ID) {
 	}
 }
 
+// subscriptionChanges returns the last entry for each topic in subs, with the
+// unsubscribes first, in the order the topics are first mentioned. The last
+// entry for a topic decides whether the peer ends up subscribed to it, and
+// applying the unsubscribes first lets a peer at its subscription limit replace
+// topics within one RPC.
+func subscriptionChanges(subs []*pb.RPC_SubOpts) []*pb.RPC_SubOpts {
+	if len(subs) < 2 {
+		return subs
+	}
+	last := make(map[string]*pb.RPC_SubOpts, len(subs))
+	topics := make([]string, 0, len(subs)) // in order of first mention
+	for _, s := range subs {
+		t := s.GetTopicid()
+		if _, ok := last[t]; !ok {
+			topics = append(topics, t)
+		}
+		last[t] = s
+	}
+	out := make([]*pb.RPC_SubOpts, 0, len(topics))
+	for _, subscribe := range []bool{false, true} {
+		for _, t := range topics {
+			if s := last[t]; s.GetSubscribe() == subscribe {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
 func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 	// pass the rpc through app specific validation (if any available).
 	if p.appSpecificRpcInspector != nil {
@@ -1510,12 +1625,25 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 		}
 	}
 
+	if p.maxSubscriptionsPerPeer > 0 {
+		subs = subscriptionChanges(subs)
+	}
+	var tooLong, overLimit int
 	for _, subopt := range subs {
 		t := subopt.GetTopicid()
 
 		if subopt.GetSubscribe() {
-			tmap, ok := p.topics[t]
-			if !ok {
+			if p.maxTopicLength > 0 && len(t) > p.maxTopicLength {
+				tooLong++
+				continue
+			}
+			tmap, topicExists := p.topics[t]
+			_, seenBefore := tmap[rpc.from]
+			if !seenBefore && p.maxSubscriptionsPerPeer > 0 && p.peerSubCounts[rpc.from] >= p.maxSubscriptionsPerPeer {
+				overLimit++
+				continue
+			}
+			if !topicExists {
 				tmap = make(map[peer.ID]peerTopicState)
 				p.topics[t] = tmap
 			}
@@ -1525,9 +1653,9 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 				// If the peer requested partial, they support it by default
 				supportsPartial: subopt.GetRequestsPartial() || subopt.GetSupportsSendingPartial(),
 			}
-			_, seenBefore := tmap[rpc.from]
 			tmap[rpc.from] = pts
 			if !seenBefore {
+				p.peerSubCounts[rpc.from]++
 				if topic, ok := p.myTopics[t]; ok {
 					peer := rpc.from
 					topic.sendNotification(PeerEvent{PeerJoin, peer})
@@ -1540,12 +1668,22 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 			}
 			if _, ok := tmap[rpc.from]; ok {
 				delete(tmap, rpc.from)
+				if count := p.peerSubCounts[rpc.from]; count <= 1 {
+					delete(p.peerSubCounts, rpc.from)
+				} else {
+					p.peerSubCounts[rpc.from] = count - 1
+				}
 				if len(tmap) == 0 {
 					delete(p.topics, t)
 				}
 				p.notifyLeave(t, rpc.from)
 			}
 		}
+	}
+	if tooLong+overLimit > 0 {
+		p.logger.Debug("ignored subscriptions from peer", "peer", rpc.from,
+			"overTopicLimit", overLimit, "maxSubscriptionsPerPeer", p.maxSubscriptionsPerPeer,
+			"overLengthLimit", tooLong, "maxTopicLength", p.maxTopicLength)
 	}
 
 	// ask the router to vet the peer before commiting any processing resources
@@ -1799,6 +1937,11 @@ func (p *PubSub) Join(topic string, opts ...TopicOpt) (*Topic, error) {
 func (p *PubSub) tryJoin(topic string, opts ...TopicOpt) (*Topic, bool, error) {
 	if p.subFilter != nil && !p.subFilter.CanSubscribe(topic) {
 		return nil, false, fmt.Errorf("topic is not allowed by the subscription filter")
+	}
+
+	if p.maxTopicLength > 0 && len(topic) > p.maxTopicLength {
+		p.logger.Warn("joining a topic longer than the topic length limit: remote subscriptions to it are ignored, so no peers will be known for it",
+			"topicLength", len(topic), "maxTopicLength", p.maxTopicLength)
 	}
 
 	t := &Topic{

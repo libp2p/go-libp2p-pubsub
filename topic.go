@@ -38,6 +38,9 @@ type Topic struct {
 
 	fanoutOnly bool
 
+	// joinSeq orders topics by when this node joined them.
+	joinSeq uint64
+
 	requestPartialMessages  bool
 	supportsPartialMessages bool
 }
