@@ -2,6 +2,7 @@ package pubsub
 
 import (
 	"context"
+	"errors"
 	"math/rand"
 	"time"
 
@@ -27,8 +28,9 @@ const discoveryAdvertiseRetryInterval = 2 * time.Minute
 type DiscoverOpt func(*discoverOptions) error
 
 type discoverOptions struct {
-	connFactory BackoffConnectorFactory
-	opts        []discovery.Option
+	connFactory  BackoffConnectorFactory
+	opts         []discovery.Option
+	pollInterval time.Duration
 }
 
 func defaultDiscoverOptions() *discoverOptions {
@@ -37,6 +39,7 @@ func defaultDiscoverOptions() *discoverOptions {
 	cacheSize := 100
 	dialTimeout := time.Minute * 2
 	discoverOpts := &discoverOptions{
+		pollInterval: DiscoveryPollInterval,
 		connFactory: func(host host.Host) (*discimpl.BackoffConnector, error) {
 			backoff := discimpl.NewExponentialBackoff(minBackoff, maxBackoff, discimpl.FullJitter, time.Second, 5.0, 0, rand.New(rngSrc))
 			return discimpl.NewBackoffConnector(host, cacheSize, dialTimeout, backoff)
@@ -119,7 +122,7 @@ func (d *discover) pollTimer() {
 		return
 	}
 
-	ticker := time.NewTicker(DiscoveryPollInterval)
+	ticker := time.NewTicker(d.options.pollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -326,6 +329,20 @@ func (d *pubSubDiscovery) Advertise(ctx context.Context, ns string, opts ...disc
 
 func (d *pubSubDiscovery) FindPeers(ctx context.Context, ns string, opts ...discovery.Option) (<-chan peer.AddrInfo, error) {
 	return d.Discovery.FindPeers(ctx, "floodsub:"+ns, append(opts, d.opts...)...)
+}
+
+// WithDiscoveryPollInterval sets the interval between background checks for
+// more peers on this PubSub instance. It defaults to DiscoveryPollInterval.
+// Longer intervals reduce work on idle topics but can delay finding new peers.
+// Subscription, relay and publish readiness checks still trigger discovery directly.
+func WithDiscoveryPollInterval(interval time.Duration) DiscoverOpt {
+	return func(d *discoverOptions) error {
+		if interval <= 0 {
+			return errors.New("discovery poll interval must be positive")
+		}
+		d.pollInterval = interval
+		return nil
+	}
 }
 
 // WithDiscoveryOpts passes libp2p Discovery options into the PubSub discovery subsystem
