@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/discovery"
@@ -121,6 +123,100 @@ func (d *dummyDiscovery) FindPeers(ctx context.Context, ns string, opts ...disco
 		close(retCh)
 	}()
 	return retCh, nil
+}
+
+type countingDiscovery struct {
+	dummyDiscovery
+	calls atomic.Int64
+}
+
+func (d *countingDiscovery) FindPeers(context.Context, string, ...discovery.Option) (<-chan peer.AddrInfo, error) {
+	d.calls.Add(1)
+	ch := make(chan peer.AddrInfo)
+	close(ch)
+	return ch, nil
+}
+
+func TestDiscoveryPollInterval(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		regular, slow := new(countingDiscovery), new(countingDiscovery)
+		a := getPubsub(ctx, hosts[0], WithDiscovery(regular))
+		b := getPubsub(ctx, hosts[1], WithDiscovery(slow, WithDiscoveryPollInterval(5*DiscoveryPollInterval)))
+		synctest.Wait() // let the initial polls finish before subscribing
+		for _, ps := range []*PubSub{a, b} {
+			topic, err := ps.Join("sparse")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := topic.Subscribe(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Both subscriptions discover immediately, then follow independent timers.
+		for tick := 0; tick <= 5; tick++ {
+			if tick > 0 {
+				time.Sleep(DiscoveryPollInterval)
+			}
+			synctest.Wait()
+			if got := regular.calls.Load(); got != int64(1+tick) {
+				t.Fatalf("tick %d: default discovery called %d times", tick, got)
+			}
+			if got := slow.calls.Load(); got != int64(1+tick/5) {
+				t.Fatalf("tick %d: slow discovery called %d times", tick, got)
+			}
+		}
+	})
+}
+
+func TestDiscoveryReadinessBeforeNextPoll(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		server := newDiscoveryServer()
+		client := &mockDiscoveryClient{host: hosts[0], server: server}
+		sender := getPubsub(ctx, hosts[0], WithDiscovery(client,
+			WithDiscoveryOpts(discovery.Limit(1)), WithDiscoveryPollInterval(time.Minute)))
+		receiver := getPubsub(ctx, hosts[1])
+		synctest.Wait() // no more background polls for a minute
+
+		out, err := sender.Join("late")
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := receiver.Join("late")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := in.Subscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := server.Advertise("floodsub:late", *host.InfoFromHost(hosts[1]), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+
+		deadline, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if err := out.Publish(deadline, []byte("hello"), WithReadiness(MinTopicSize(1))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sub.Next(deadline); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestInvalidDiscoveryPollInterval(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		opt := WithDiscovery(&dummyDiscovery{}, WithDiscoveryPollInterval(interval))
+		if err := opt(&PubSub{disc: &discover{}}); err == nil {
+			t.Fatalf("accepted poll interval %s", interval)
+		}
+	}
 }
 
 func TestSimpleDiscovery(t *testing.T) {
