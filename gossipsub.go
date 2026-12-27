@@ -970,6 +970,10 @@ func (gs *GossipSubRouter) AcceptFrom(p peer.ID) AcceptStatus {
 // peers. They need to be sent right before the validation because they
 // should be seen by the peers as soon as possible.
 func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
+	if from != gs.p.host.ID() {
+		gs.requests.arrived(msgs)
+	}
+
 	tmids := make(map[string][]string)
 	for _, msg := range msgs {
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {

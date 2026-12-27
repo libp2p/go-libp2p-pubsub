@@ -37,6 +37,11 @@ type neededMessage struct {
 	// request is sent, so windowEnd is zero while the request waits in the send queue.
 	asked     peer.ID
 	windowEnd time.Time
+
+	// the copies that have arrived and whose validation isn't over
+	copies map[*Message]struct{}
+	// whether a copy has arrived since the last request
+	arrived bool
 }
 
 type offer struct {
@@ -76,8 +81,7 @@ func (rt *requestTracker) addOffer(p peer.ID, topic, mid string) {
 		return
 	}
 	if !ok {
-		m = &neededMessage{offers: make(map[peer.ID]*offer)}
-		rt.messages[mid] = m
+		m = rt.addMessage(mid)
 	}
 	m.offers[p] = &offer{topic: topic, announced: time.Now()}
 	rt.offers[p]++
@@ -87,6 +91,36 @@ func (rt *requestTracker) addOffer(p peer.ID, topic, mid string) {
 func (rt *requestTracker) offerTTL() time.Duration {
 	params := &rt.gs.params
 	return min(params.OfferTTL, time.Duration(params.HistoryLength)*params.HeartbeatInterval)
+}
+
+func (rt *requestTracker) addMessage(mid string) *neededMessage {
+	m := &neededMessage{offers: make(map[peer.ID]*offer)}
+	rt.messages[mid] = m
+	return m
+}
+
+// arrived notes that copies of messages have arrived, which are validated next. The router requests a
+// message again only if it loses the copy before validation has accepted, rejected or ignored it.
+func (rt *requestTracker) arrived(msgs []*Message) {
+	if rt == nil {
+		return
+	}
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	for _, msg := range msgs {
+		mid := rt.gs.p.idGen.ID(msg)
+		m, ok := rt.messages[mid]
+		if !ok {
+			m = rt.addMessage(mid)
+		}
+		if m.copies == nil {
+			m.copies = make(map[*Message]struct{})
+		}
+		m.copies[msg] = struct{}{}
+		m.arrived = true
+	}
 }
 
 func (rt *requestTracker) dropOffer(m *neededMessage, p peer.ID) {
@@ -130,7 +164,7 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 
 	now := time.Now()
 	m, ok := rt.messages[mid]
-	if !ok || m.requested(now) || gs.p.seenMessage(mid) {
+	if !ok || m.requested(now) || len(m.copies) > 0 || gs.p.seenMessage(mid) {
 		return "", false
 	}
 
@@ -155,7 +189,7 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 			continue
 		}
 		gs.iasked[p]++
-		m.asked, m.windowEnd = p, time.Time{}
+		m.asked, m.windowEnd, m.arrived = p, time.Time{}, false
 		return p, true
 	}
 	return "", false
@@ -182,7 +216,11 @@ func (rt *requestTracker) expireOffers() []string {
 				rt.dropOffer(m, p)
 			}
 		}
-		if m.requested(now) {
+		if rt.gs.p.deliveredMessages.Has(mid) { // by the router itself, which tracers aren't told
+			rt.drop(mid, m)
+			continue
+		}
+		if m.requested(now) || len(m.copies) > 0 {
 			continue
 		}
 		if len(m.offers) == 0 {
@@ -196,12 +234,12 @@ func (rt *requestTracker) expireOffers() []string {
 
 // queuedRequests calls f for each message that rpc requests from p, and returns their IDs. The rpc has
 // just left the send queue, or didn't get into it.
-func (rt *requestTracker) queuedRequests(rpc *RPC, p peer.ID, f func(m *neededMessage)) []string {
+func (rt *requestTracker) queuedRequests(rpc *RPC, p peer.ID, f func(mid string, m *neededMessage)) []string {
 	var mids []string
 	for _, iwant := range rpc.GetControl().GetIwant() {
 		for _, mid := range iwant.GetMessageIDs() {
 			if m, ok := rt.messages[mid]; ok && m.asked == p && m.windowEnd.IsZero() {
-				f(m)
+				f(mid, m)
 				mids = append(mids, mid)
 			}
 		}
@@ -230,17 +268,22 @@ func (rt *requestTracker) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration)
 
 	now := time.Now()
 	window := rt.gs.params.IWantWindow
-	mids := rt.queuedRequests(rpc, p, func(m *neededMessage) {
+	var promised []string
+	mids := rt.queuedRequests(rpc, p, func(mid string, m *neededMessage) {
 		m.windowEnd = now.Add(window)
+		// Once a copy has arrived, the peer's answer may be a duplicate, which doesn't fulfil a promise.
+		if !m.arrived {
+			promised = append(promised, mid)
+		}
 		if o, ok := m.offers[p]; ok {
 			o.requests++
 			o.requested = now
 		}
 	})
-	if len(mids) > 0 {
-		rt.gs.gossipTracer.AddPromise(p, mids)
-		rt.requestAfter(window, mids)
+	if len(promised) > 0 {
+		rt.gs.gossipTracer.AddPromise(p, promised)
 	}
+	rt.requestAfter(window, mids)
 }
 
 // DropRPC turns to the other offers for the messages that the RPC requested.
@@ -252,7 +295,7 @@ func (rt *requestTracker) DropRPC(rpc *RPC, p peer.ID) {
 	rt.Lock()
 	defer rt.Unlock()
 
-	mids := rt.queuedRequests(rpc, p, func(m *neededMessage) { m.asked = "" })
+	mids := rt.queuedRequests(rpc, p, func(_ string, m *neededMessage) { m.asked = "" })
 	if len(mids) > 0 {
 		rt.full[p] = struct{}{}
 		rt.requestAfter(0, mids)
@@ -283,11 +326,38 @@ func (rt *requestTracker) DeliverMessage(msg *Message) {
 	rt.forget(msg)
 }
 
-// RejectMessage drops the offers of a message that validation has rejected or ignored.
+// RejectMessage drops the offers of a message that validation has rejected or ignored. If the copy was
+// lost before a verdict, or if its signature is wrong, another copy can still be valid: the message is
+// requested again.
 func (rt *requestTracker) RejectMessage(msg *Message, reason string) {
 	switch reason {
 	case RejectValidationFailed, RejectValidationIgnored:
 		rt.forget(msg)
+	case RejectValidationQueueFull, RejectValidationThrottled, RejectInvalidSignature:
+		rt.copyDone(msg)
+	}
+}
+
+// DuplicateMessage is called for a copy that another one has overtaken on the way to validation, too.
+func (rt *requestTracker) DuplicateMessage(msg *Message) {
+	rt.copyDone(msg)
+}
+
+// copyDone notes that validation gives no verdict on the message from this copy. If it was the last one,
+// the message is requested again, unless validation has marked it as seen for good.
+func (rt *requestTracker) copyDone(msg *Message) {
+	mid := rt.gs.p.idGen.ID(msg)
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	m, ok := rt.messages[mid]
+	if !ok {
+		return
+	}
+	delete(m.copies, msg)
+	if len(m.copies) == 0 && len(m.offers) > 0 && !m.requested(time.Now()) {
+		rt.requestAfter(0, []string{mid})
 	}
 }
 
@@ -298,9 +368,13 @@ func (rt *requestTracker) forget(msg *Message) {
 	defer rt.Unlock()
 
 	if m, ok := rt.messages[mid]; ok {
-		for p := range m.offers {
-			rt.dropOffer(m, p)
-		}
-		delete(rt.messages, mid)
+		rt.drop(mid, m)
 	}
+}
+
+func (rt *requestTracker) drop(mid string, m *neededMessage) {
+	for p := range m.offers {
+		rt.dropOffer(m, p)
+	}
+	delete(rt.messages, mid)
 }
