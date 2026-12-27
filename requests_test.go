@@ -96,6 +96,19 @@ func (f *fakePeer) requests(mid string) (times []time.Time) {
 	return times
 }
 
+func (f *fakePeer) gotIDontWant(mid string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, rpc := range f.received {
+		for _, idontwant := range rpc.GetControl().GetIdontwant() {
+			if slices.Contains(idontwant.GetMessageIDs(), mid) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // newNodeWithFakePeers returns a router that is subscribed to a topic and connected to n fake peers.
 // The ID of a message is its data.
 func newNodeWithFakePeers(ctx context.Context, t *testing.T, n int, opts ...Option) (*PubSub, []*fakePeer) {
@@ -443,7 +456,8 @@ func TestRetriesToOnePeerShareAnRPC(t *testing.T) {
 	})
 }
 
-// A peer breaks its promise to answer only if the request has been sent to it, and no copy had arrived.
+// A peer promises to answer only if the request has been sent to it, no copy has arrived by then, and the
+// peer hasn't got an IDONTWANT for the message.
 func TestRequestPromise(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -492,6 +506,21 @@ func TestRequestPromise(t *testing.T) {
 		peers[1].announce("late")
 		time.Sleep(testWindow + 20*time.Millisecond)
 		expectPromises("sent when no other copy arrived", 0, 2, 0)
+
+		// a peer that has got an IDONTWANT ignores the request
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			lost := &Message{Message: &pb.Message{Topic: proto.String("test"), Data: []byte("declined")}}
+			gs.requests.arrived([]*Message{lost})
+			idontwant := []*pb.ControlIDontWant{{MessageIDs: []string{"declined"}}}
+			gs.tracer.SendRPCCompleted(rpcWithControl(nil, nil, nil, nil, nil, idontwant), peers[1].ID(), 0)
+			gs.requests.RejectMessage(lost, RejectValidationThrottled)
+		})
+		peers[1].announce("declined")
+		time.Sleep(20 * time.Millisecond)
+		if n := len(peers[1].requests("declined")); n != 1 {
+			t.Errorf("expected 1 request to the peer that ignores it, got %d", n)
+		}
+		expectPromises("sent after an IDONTWANT", 0, 2, 0)
 	})
 }
 
@@ -682,6 +711,147 @@ func TestRequestAfterThrottledValidation(t *testing.T) {
 				time.Sleep(time.Second)
 				if n := len(peers[1].requests("second")); tc.expected == 0 && n != 0 {
 					t.Errorf("expected no requests later, got %d", n)
+				}
+			})
+		})
+	}
+}
+
+// After a lost copy, the peers that were told IDONTWANT are asked last.
+func TestRequestAfterIDontWant(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		params := requestParams()
+		params.IDontWantMessageThreshold = 1
+		ps, peers := newNodeWithFakePeers(ctx, t, 10, WithGossipSubParams(params),
+			WithValidateThrottle(0), // loses every message
+			WithDefaultValidator(func(context.Context, peer.ID, *Message) bool { return true }))
+
+		// all peers but the one that sent the copy, and those that the mesh has no room for, are told
+		peers[0].push("msg")
+		time.Sleep(20 * time.Millisecond)
+		var told, others []*fakePeer
+		for _, p := range peers {
+			if p.gotIDontWant("msg") {
+				told = append(told, p)
+			} else {
+				others = append(others, p)
+			}
+		}
+		if len(told) == 0 || len(others) < 2 {
+			t.Fatalf("expected an IDONTWANT at some peers, got it at %d of %d", len(told), len(peers))
+		}
+
+		for _, p := range told {
+			p.announce("msg")
+		}
+		time.Sleep(20 * time.Millisecond) // the first of them is asked, as nobody else offers it
+		for _, p := range others {
+			p.announce("msg")
+		}
+		time.Sleep(time.Duration(len(others)) * (testWindow + 10*time.Millisecond))
+		for _, p := range others {
+			if n := len(p.requests("msg")); n != 1 {
+				t.Errorf("expected 1 request to a peer that wasn't told, got %d", n)
+			}
+		}
+		n := 0
+		for _, p := range told {
+			n += len(p.requests("msg"))
+		}
+		if n != 1 {
+			t.Errorf("expected 1 request to the peers that were told, got %d", n)
+		}
+
+		told[0].disconnect()
+		time.Sleep(20 * time.Millisecond)
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			gs.requests.Lock()
+			defer gs.requests.Unlock()
+			if n := len(gs.requests.messages["msg"].declined); n != len(told)-1 {
+				t.Errorf("expected %d peers to be left that were told, got %d", len(told)-1, n)
+			}
+		})
+	})
+}
+
+// A peer ignores requests until its record of the IDONTWANT expires. If nobody else offers the message,
+// the router keeps requesting it from the peer until then, and from then on as often as from others.
+func TestRequestUntilIDontWantExpires(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		params := requestParams()
+		params.IDontWantMessageThreshold = 1
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params),
+			WithValidateThrottle(0), // loses every message
+			WithDefaultValidator(func(context.Context, peer.ID, *Message) bool { return true }))
+
+		peers[0].push("msg")
+		time.Sleep(20 * time.Millisecond)
+		if !peers[1].gotIDontWant("msg") {
+			t.Fatal("expected an IDONTWANT")
+		}
+		wait := params.HeartbeatInterval * 11 / 10
+		time.Sleep(wait) // a heartbeat doesn't make the router forget the IDONTWANT
+		peers[1].announce("msg")
+		ttl := time.Duration(params.IDontWantMessageTTL) * params.HeartbeatInterval
+		time.Sleep(ttl - wait)
+		ignored := len(peers[1].requests("msg"))
+		if expected := int((ttl-wait)/testWindow) + 1; ignored != expected {
+			t.Errorf("expected %d requests until the IDONTWANT expires, got %d", expected, ignored)
+		}
+		time.Sleep(time.Duration(params.GossipRetransmission+1) * testWindow)
+		if n := len(peers[1].requests("msg")) - ignored; n != params.GossipRetransmission {
+			t.Errorf("expected %d requests afterwards, got %d", params.GossipRetransmission, n)
+		}
+
+		time.Sleep(time.Duration(params.HistoryLength) * params.HeartbeatInterval)
+		if n := storedRequests(ps); n != 0 {
+			t.Errorf("expected nothing to be stored in the end, got %d entries", n)
+		}
+	})
+}
+
+// An IDONTWANT can wait in the send queue while the router loses the message and forgets it.
+func TestLateIDontWant(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts   []Option
+		stored int
+	}{
+		"message lost":     {opts: []Option{WithValidateThrottle(0)}, stored: 1},
+		"message accepted": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				params := requestParams()
+				params.IDontWantMessageThreshold = 1
+				ps, peers := newNodeWithFakePeers(ctx, t, 2, append(tc.opts, WithGossipSubParams(params),
+					WithDefaultValidator(func(context.Context, peer.ID, *Message) bool { return true }))...)
+				slow := newRpcQueue(10) // sends nothing by itself
+				withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[1].ID()] = slow })
+
+				peers[0].push("msg")
+				time.Sleep(params.HeartbeatInterval)
+				if n := storedRequests(ps); n != 0 {
+					t.Fatalf("expected the message to be forgotten, got %d entries", n)
+				}
+				withGSRouter(ps, func(gs *GossipSubRouter) {
+					rpc := slow.queue.Pop()
+					if len(rpc.GetControl().GetIdontwant()) != 1 {
+						t.Errorf("expected an IDONTWANT to wait, got %v", rpc)
+					}
+					gs.tracer.SendRPCCompleted(rpc, peers[1].ID(), 0)
+				})
+				if n := storedRequests(ps); n != tc.stored {
+					t.Errorf("expected %d messages with an IDONTWANT, got %d", tc.stored, n)
+				}
+				time.Sleep(time.Duration(params.IDontWantMessageTTL+1) * params.HeartbeatInterval)
+				if n := storedRequests(ps); n != 0 {
+					t.Errorf("expected the IDONTWANT to be forgotten, got %d entries", n)
 				}
 			})
 		})

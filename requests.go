@@ -42,13 +42,22 @@ type neededMessage struct {
 	copies map[*Message]struct{}
 	// whether a copy has arrived since the last request
 	arrived bool
+	// when the router sent an IDONTWANT to the peers: they ignore requests until it expires
+	declined map[peer.ID]time.Time
 }
 
 type offer struct {
 	topic     string
 	announced time.Time // the last IHAVE
-	requests  int       // number of requests sent to the peer
+	requests  int       // number of requests that the peer counts
 	requested time.Time // the last one, or zero
+}
+
+// ignores returns whether p probably ignores requests for the message after an IDONTWANT.
+func (rt *requestTracker) ignores(p peer.ID, m *neededMessage, now time.Time) bool {
+	params := &rt.gs.params
+	at, ok := m.declined[p]
+	return ok && now.Sub(at) < time.Duration(params.IDontWantMessageTTL)*params.HeartbeatInterval
 }
 
 // requested returns whether a request for the message is open.
@@ -168,11 +177,18 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 		return "", false
 	}
 
-	// Peers that weren't asked yet come first, then the one asked longest ago. Among equal peers the
-	// order is random: if all routers preferred the same peers, these would get most of the requests.
+	// Peers that ignore requests for the message come last. Among the others, those that weren't asked
+	// yet come first, then the one asked longest ago. Among equal peers the order is random: if all
+	// routers preferred the same peers, these would get most of the requests.
 	peers := slices.Collect(maps.Keys(m.offers))
 	shufflePeers(peers)
 	slices.SortFunc(peers, func(a, b peer.ID) int {
+		if ignored := rt.ignores(a, m, now); ignored != rt.ignores(b, m, now) {
+			if ignored {
+				return 1
+			}
+			return -1
+		}
 		return m.offers[a].requested.Compare(m.offers[b].requested)
 	})
 
@@ -220,11 +236,19 @@ func (rt *requestTracker) expireOffers() []string {
 			rt.drop(mid, m)
 			continue
 		}
+		for p := range m.declined {
+			if !rt.ignores(p, m, now) {
+				delete(m.declined, p)
+			}
+		}
 		if m.requested(now) || len(m.copies) > 0 {
 			continue
 		}
 		if len(m.offers) == 0 {
-			delete(rt.messages, mid)
+			// a peer that ignores requests may still announce the message
+			if len(m.declined) == 0 {
+				delete(rt.messages, mid)
+			}
 			continue
 		}
 		mids = append(mids, mid)
@@ -257,9 +281,10 @@ func (rt *requestTracker) requestAfter(d time.Duration, mids []string) {
 var _ RawTracer = (*requestTracker)(nil)
 
 // SendRPCCompleted starts the window of the requests in the RPC. From now on the peer can answer, so its
-// promise counts too.
+// promise counts too. It also takes note of each IDONTWANT in the RPC.
 func (rt *requestTracker) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration) {
-	if len(rpc.GetControl().GetIwant()) == 0 {
+	ctl := rpc.GetControl()
+	if len(ctl.GetIwant()) == 0 && len(ctl.GetIdontwant()) == 0 {
 		return
 	}
 
@@ -267,17 +292,37 @@ func (rt *requestTracker) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration)
 	defer rt.Unlock()
 
 	now := time.Now()
+	for _, idontwant := range ctl.GetIdontwant() {
+		for _, mid := range idontwant.GetMessageIDs() {
+			m, ok := rt.messages[mid]
+			if !ok {
+				if rt.gs.p.seenMessage(mid) {
+					continue // it needs no more requests
+				}
+				// the router has lost the message, and forgotten it before the IDONTWANT went out
+				m = rt.addMessage(mid)
+			}
+			if m.declined == nil {
+				m.declined = make(map[peer.ID]time.Time)
+			}
+			m.declined[p] = now
+		}
+	}
+
 	window := rt.gs.params.IWantWindow
 	var promised []string
 	mids := rt.queuedRequests(rpc, p, func(mid string, m *neededMessage) {
 		m.windowEnd = now.Add(window)
+		ignored := rt.ignores(p, m, now)
 		// Once a copy has arrived, the peer's answer may be a duplicate, which doesn't fulfil a promise.
-		if !m.arrived {
+		if !m.arrived && !ignored {
 			promised = append(promised, mid)
 		}
 		if o, ok := m.offers[p]; ok {
-			o.requests++
 			o.requested = now
+			if !ignored {
+				o.requests++
+			}
 		}
 	})
 	if len(promised) > 0 {
@@ -312,6 +357,7 @@ func (rt *requestTracker) OnClosedOutboundStream(p peer.ID) {
 		if _, ok := m.offers[p]; ok {
 			rt.dropOffer(m, p)
 		}
+		delete(m.declined, p)
 		if m.asked == p {
 			m.asked = ""
 			mids = append(mids, mid)
