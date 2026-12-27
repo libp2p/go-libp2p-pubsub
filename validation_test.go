@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -271,6 +274,108 @@ func TestValidateOverload(t *testing.T) {
 				close(block)
 
 				wg.Wait()
+			})
+		})
+	}
+}
+
+type rejectTracer struct {
+	mockRawTracer
+	reject func(msg *Message, reason string)
+}
+
+func (rt *rejectTracer) RejectMessage(msg *Message, reason string) { rt.reject(msg, reason) }
+
+func TestValidateAnotherCopyAfterThrottle(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		opts    []Option       // for a limit on all validations
+		valOpts []ValidatorOpt // for a limit on the topic's validator
+		before  []ValidatorOpt // for another validator, if set
+		again   bool           // another copy is validated
+	}{
+		{
+			name:  "global limit",
+			opts:  []Option{WithValidateThrottle(1)},
+			again: true,
+		}, {
+			name:   "global limit after an inline validator",
+			opts:   []Option{WithValidateThrottle(1)},
+			before: []ValidatorOpt{WithValidatorInline(true)},
+		}, {
+			name:    "topic limit",
+			valOpts: []ValidatorOpt{WithValidatorConcurrency(1)},
+			again:   true,
+		}, {
+			name:    "topic limit after an inline validator",
+			valOpts: []ValidatorOpt{WithValidatorConcurrency(1)},
+			before:  []ValidatorOpt{WithValidatorInline(true)},
+		}, {
+			name:    "topic limit with another asynchronous validator",
+			valOpts: []ValidatorOpt{WithValidatorConcurrency(1)},
+			before:  []ValidatorOpt{WithValidatorInline(false)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				first, second := makeTestMessage(1), makeTestMessage(2)
+				runs := 0 // of the other validator, on the second message
+				var ps *PubSub
+				throttled := 0
+				tracer := &rejectTracer{reject: func(msg *Message, reason string) {
+					if msg.Message == second && reason == RejectValidationThrottled && ps.seenMessage(ps.idGen.ID(msg)) {
+						throttled++
+					}
+				}}
+				opts := append(tc.opts, WithMessageSignaturePolicy(LaxNoSign), WithRawTracer(tracer))
+				if tc.before != nil {
+					opts = append(opts, WithDefaultValidator(func(_ context.Context, _ peer.ID, msg *Message) bool {
+						if msg.Message == second {
+							runs++
+						}
+						return true
+					}, tc.before...))
+				}
+				ps = getPubsub(ctx, getDefaultHosts(t, 1)[0], opts...)
+				release := make(chan struct{})
+				err := ps.RegisterTopicValidator(first.GetTopic(), func(context.Context, peer.ID, *Message) bool {
+					<-release
+					return true
+				}, tc.valOpts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sub, err := ps.Subscribe(first.GetTopic())
+				if err != nil {
+					t.Fatal(err)
+				}
+				receive := func(from peer.ID, msg *pb.Message) {
+					ps.eval <- func() { ps.pushMsg(&Message{Message: msg, ReceivedFrom: from}) }
+					synctest.Wait()
+				}
+
+				// the first message occupies the validator, so the second one is dropped
+				receive("A", first)
+				receive("A", second)
+				close(release)
+				if throttled != 1 {
+					t.Fatalf("expected 1 rejection to be traced while the second message is still seen, got %d", throttled)
+				}
+				assertReceive(t, sub, first.GetData())
+				assertNeverReceives(t, sub, time.Second)
+
+				receive("B", second)
+				if tc.again {
+					assertReceive(t, sub, second.GetData())
+				} else {
+					assertNeverReceives(t, sub, time.Second)
+				}
+				if tc.before != nil && runs != 1 {
+					t.Fatalf("the other validator ran %d times on the second message", runs)
+				}
 			})
 		})
 	}

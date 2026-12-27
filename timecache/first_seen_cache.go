@@ -58,3 +58,10 @@ func (tc *FirstSeenCache) Add(s string) bool {
 	tc.m[s] = time.Now().Add(tc.ttl)
 	return true
 }
+
+func (tc *FirstSeenCache) Remove(s string) {
+	tc.lk.Lock()
+	defer tc.lk.Unlock()
+
+	delete(tc.m, s)
+}

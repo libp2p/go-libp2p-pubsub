@@ -368,12 +368,12 @@ loop:
 		select {
 		case v.validateThrottle <- struct{}{}:
 			go func() {
-				v.doValidateTopic(async, src, msg, result, onValid)
+				v.doValidateTopic(async, src, msg, result, len(inline) > 0, onValid)
 				<-v.validateThrottle
 			}()
 		default:
 			v.p.logger.Debug("message validation throttled; dropping message from peer", "peer", src)
-			v.tracer.RejectMessage(msg, RejectValidationThrottled)
+			v.rejectThrottled(msg, len(inline) > 0)
 		}
 		return nil
 	}
@@ -387,6 +387,16 @@ loop:
 	return onValid(msg)
 }
 
+// rejectThrottled drops a message because too many validations are running. Another copy of it can be
+// validated later, unless a validator may have run on this one: they run only once for each message.
+func (v *validation) rejectThrottled(msg *Message, ran bool) {
+	v.tracer.RejectMessage(msg, RejectValidationThrottled)
+	if !ran {
+		// only now, so that the tracers are done with this copy before the next one gets in
+		v.p.seenMessages.Remove(v.p.idGen.ID(msg))
+	}
+}
+
 func (v *validation) validateSignature(msg *Message) bool {
 	err := verifyMessageSignature(msg.Message)
 	if err != nil {
@@ -397,7 +407,7 @@ func (v *validation) validateSignature(msg *Message) bool {
 	return true
 }
 
-func (v *validation) doValidateTopic(vals []*validatorImpl, src peer.ID, msg *Message, r ValidationResult, onValid func(*Message) error) {
+func (v *validation) doValidateTopic(vals []*validatorImpl, src peer.ID, msg *Message, r ValidationResult, ran bool, onValid func(*Message) error) {
 	result := v.validateTopic(vals, src, msg)
 
 	if result == ValidationAccept && r != ValidationAccept {
@@ -417,7 +427,7 @@ func (v *validation) doValidateTopic(vals []*validatorImpl, src peer.ID, msg *Me
 		return
 	case validationThrottled:
 		v.p.logger.Debug("message validation throttled; ignoring message from peer", "peer", src)
-		v.tracer.RejectMessage(msg, RejectValidationThrottled)
+		v.rejectThrottled(msg, ran || len(vals) > 1)
 
 	default:
 		// BUG: this would be an internal programming error, so a panic seems appropiate.
