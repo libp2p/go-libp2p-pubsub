@@ -217,6 +217,8 @@ type GossipSubParams struct {
 
 	// If a GRAFT comes before GraftFloodThreshold has elapsed since the last PRUNE,
 	// then there is an extra score penalty applied to the peer through P7.
+	// It is also how long after sending a GRAFT we accept Peer eXchange in the
+	// PRUNE that answers it.
 	GraftFloodThreshold time.Duration
 
 	// MaxIHaveLength is the maximum number of messages to include in an IHAVE message.
@@ -236,9 +238,12 @@ type GossipSubParams struct {
 	// MaxIDontWantMessages is the maximum number of IDONTWANT messages to accept from a peer within a heartbeat.
 	MaxIDontWantMessages int
 
-	// Time to wait for a message requested through IWANT following an IHAVE advertisement.
+	// Time to wait for a message requested through IWANT following an IHAVE advertisement,
+	// before a follow-up IWANT for it. Until then, the request counts against
+	// MaxIWantsPerMessageID and the same peer is not asked for the message again.
+	// With IWantAdaptiveHorizon, an estimate of the peer's response time takes its place there.
 	// If the message is not received within this window, a broken promise is declared and
-	// the router may apply bahavioural penalties.
+	// the router may apply behavioural penalties.
 	IWantFollowupTime time.Duration
 
 	// IDONTWANT is only sent for messages larger than the threshold. This should be greater than
@@ -350,27 +355,27 @@ func NewGossipSubWithRouter(ctx context.Context, h host.Host, rt PubSubRouter, o
 func DefaultGossipSubRouter(h host.Host) *GossipSubRouter {
 	params := DefaultGossipSubParams()
 	rt := &GossipSubRouter{
-		peers:           make(map[peer.ID]protocol.ID),
-		mesh:            make(map[string]map[peer.ID]struct{}),
-		fanout:          make(map[string]map[peer.ID]struct{}),
-		lastpub:         make(map[string]int64),
-		gossip:          make(map[peer.ID][]*pb.ControlIHave),
-		control:         make(map[peer.ID]*pb.ControlMessage),
-		backoff:         make(map[string]map[peer.ID]time.Time),
-		peerhave:        make(map[peer.ID]int),
-		peerdontwant:    make(map[peer.ID]int),
-		unwanted:        make(map[peer.ID]map[checksum]int),
-		iasked:          make(map[peer.ID]int),
-		outbound:        make(map[peer.ID]bool),
-		connect:         make(chan connectInfo, params.MaxPendingConnections),
-		cab:             pstoremem.NewAddrBook(),
-		mcache:          NewMessageCache(params.HistoryGossip, params.HistoryLength),
-		protos:          GossipSubDefaultProtocols,
-		feature:         GossipSubDefaultFeatures,
-		tagTracer:       newTagTracer(h.ConnManager()),
-		params:          params,
-		reducePXRecords: defaultPXRecordReducer,
-		// outstanding IWANTs per message ID, by peer and send time.
+		peers:             make(map[peer.ID]protocol.ID),
+		mesh:              make(map[string]map[peer.ID]struct{}),
+		fanout:            make(map[string]map[peer.ID]struct{}),
+		lastpub:           make(map[string]int64),
+		gossip:            make(map[peer.ID][]*pb.ControlIHave),
+		control:           make(map[peer.ID]*pb.ControlMessage),
+		backoff:           make(map[string]map[peer.ID]time.Time),
+		pxPending:         make(map[peer.ID]map[string]time.Time),
+		peerhave:          make(map[peer.ID]int),
+		peerdontwant:      make(map[peer.ID]int),
+		unwanted:          make(map[peer.ID]map[checksum]int),
+		iasked:            make(map[peer.ID]int),
+		outbound:          make(map[peer.ID]bool),
+		connect:           make(chan connectInfo, params.MaxPendingConnections),
+		cab:               pstoremem.NewAddrBook(),
+		mcache:            NewMessageCache(params.HistoryGossip, params.HistoryLength),
+		protos:            GossipSubDefaultProtocols,
+		feature:           GossipSubDefaultFeatures,
+		tagTracer:         newTagTracer(h.ConnManager()),
+		params:            params,
+		reducePXRecords:   defaultPXRecordReducer,
 		outstandingIWants: make(map[string]*iwantState),
 	}
 
@@ -488,9 +493,28 @@ func WithFloodPublish(floodPublish bool) Option {
 	}
 }
 
+// WithAcceptPeerExchange sets whether this node acts on the peers it receives
+// through Peer eXchange in a PRUNE, by connecting to them. It is enabled by
+// default. PX is acted on only when the PRUNE answers a GRAFT this node sent
+// within the last GraftFloodThreshold, and the sender's score is at least
+// AcceptPXThreshold. PX a peer sends unprompted, for example when it prunes an
+// established mesh link on oversubscription or leaves the topic, is not acted
+// on. Disable it on nodes that don't need PX to find peers.
+func WithAcceptPeerExchange(accept bool) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("pubsub router is not gossipsub")
+		}
+		gs.ignorePX = !accept
+		return nil
+	}
+}
+
 // WithPeerExchange is a gossipsub router option that enables Peer eXchange on PRUNE.
 // This should generally be enabled in bootstrappers and well connected/trusted nodes
-// used for bootstrapping.
+// used for bootstrapping. It controls whether this node sends PX; whether it
+// acts on received PX is controlled by WithAcceptPeerExchange.
 func WithPeerExchange(doPX bool) Option {
 	return func(ps *PubSub) error {
 		gs, ok := ps.rt.(*GossipSubRouter)
@@ -668,11 +692,19 @@ type GossipSubRouter struct {
 	iasked       map[peer.ID]int                  // number of messages we have asked from peer in the last heartbeat
 	outbound     map[peer.ID]bool                 // connection direction cache, marks peers with outbound connections
 	backoff      map[string]map[peer.ID]time.Time // prune backoff
-	connect      chan connectInfo                 // px connection requests
-	cab          peerstore.AddrBook
+	// pxPending[p][topic] is set when we send a GRAFT to p for topic, with the
+	// expiry by which we expect its response. PX in a PRUNE is acted on only
+	// when it answers such a GRAFT, so a peer can't make us dial peers of its
+	// choice by grafting itself into our mesh.
+	pxPending map[peer.ID]map[string]time.Time
+	// whether PX received in a PRUNE is ignored
+	ignorePX bool
+	connect  chan connectInfo // px connection requests
+	cab      peerstore.AddrBook
 
 	// outstanding IWANTs per message ID, by peer and send time. Bounds how
-	// many distinct peers we ask for a given message at once.
+	// many distinct peers we ask for a given message at once. An expired entry
+	// no longer counts, and the peer may be asked again.
 	outstandingIWants map[string]*iwantState
 
 	// per-peer and global IWANT response-time trackers for the adaptive
@@ -885,6 +917,7 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 	delete(gs.control, p)
 	delete(gs.outbound, p)
 	delete(gs.unwanted, p)
+	delete(gs.pxPending, p)
 	delete(gs.rttPeer, p)
 }
 
@@ -950,12 +983,11 @@ func (gs *GossipSubRouter) AcceptFrom(p peer.ID) AcceptStatus {
 func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 	tmids := make(map[string][]string)
 	for _, msg := range msgs {
-		mid := gs.p.idGen.ID(msg)
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {
 			continue
 		}
 		topic := msg.GetTopic()
-		tmids[topic] = append(tmids[topic], mid)
+		tmids[topic] = append(tmids[topic], gs.p.idGen.ID(msg))
 	}
 	for topic, mids := range tmids {
 		if len(mids) == 0 {
@@ -988,7 +1020,7 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 	err := gs.extensions.HandleRPC(rpc)
 	if err != nil {
-		gs.logger.Warn("error in handling RPC", "from", rpc.from, "err", err)
+		gs.logger.Debug("error in handling RPC", "from", rpc.from, "err", err)
 	}
 
 	ctl := rpc.GetControl()
@@ -1146,13 +1178,22 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 }
 
 func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.ControlPrune {
+	grafts := ctl.GetGraft()
+	if len(grafts) == 0 {
+		return nil
+	}
+
 	var prune []string
+	var seen map[string]struct{}
+	if len(grafts) > 1 {
+		seen = make(map[string]struct{}, min(len(grafts), len(gs.mesh)))
+	}
 
 	doPX := gs.doPX
 	score := gs.score.Score(p)
 	now := time.Now()
 
-	for _, graft := range ctl.GetGraft() {
+	for _, graft := range grafts {
 		topic := graft.GetTopicID()
 
 		if !gs.p.peerFilter(p, topic) {
@@ -1165,6 +1206,13 @@ func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			doPX = false
 			// spam hardening: ignore GRAFTs for unknown topics
 			continue
+		}
+
+		if seen != nil {
+			if _, dup := seen[topic]; dup {
+				continue
+			}
+			seen[topic] = struct{}{}
 		}
 
 		// check if it is already in the mesh; if so do nothing (we might have concurrent grafting)
@@ -1266,6 +1314,19 @@ func (gs *GossipSubRouter) handlePrune(p peer.ID, ctl *pb.ControlMessage) {
 
 		px := prune.GetPeers()
 		if len(px) > 0 {
+			if gs.ignorePX {
+				gs.logger.Debug("PRUNE: ignoring PX; accepting PX is disabled", "peer", p, "topic", topic)
+				continue
+			}
+			// PX replaces a mesh link we asked for. Act on it only when this
+			// PRUNE answers a GRAFT we sent, so a peer that grafted itself into
+			// our mesh, or one we never grafted, can't choose peers for us to
+			// dial. Without this a connected peer needs only a zero score,
+			// which meets the default acceptPXThreshold of zero.
+			if !gs.consumePX(p, topic) {
+				gs.logger.Debug("PRUNE: ignoring PX that does not answer a GRAFT we sent", "peer", p, "topic", topic)
+				continue
+			}
 			// we ignore PX from peers with insufficient score
 			if score < gs.acceptPXThreshold {
 				gs.logger.Debug("PRUNE: ignoring PX from peer with insufficient score", "peer", p, "score", score, "topic", topic)
@@ -1420,8 +1481,8 @@ func (gs *GossipSubRouter) connector() {
 func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishOptions) {
 	strategy := opts.Strategy
 	for _, msg := range messages {
-		gs.fulfillIWant(msg)
 		msgID := gs.p.idGen.ID(msg)
+		gs.clearIWants(msgID, msg.ReceivedFrom)
 		for p, rpc := range gs.rpcs(msg) {
 			strategy.AddRPC(p, msgID, rpc)
 		}
@@ -1433,7 +1494,7 @@ func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishO
 }
 
 func (gs *GossipSubRouter) Publish(msg *Message) {
-	gs.fulfillIWant(msg)
+	gs.clearIWants(gs.p.idGen.ID(msg), msg.ReceivedFrom)
 	for p, rpc := range gs.rpcs(msg) {
 		gs.sendRPC(p, rpc, false)
 	}
@@ -1612,9 +1673,40 @@ func (gs *GossipSubRouter) Leave(topic string) {
 }
 
 func (gs *GossipSubRouter) sendGraft(p peer.ID, topic string) {
+	gs.expectPX(p, topic)
 	graft := []*pb.ControlGraft{{TopicID: &topic}}
 	out := rpcWithControl(nil, nil, nil, graft, nil, nil)
 	gs.sendRPC(p, out, false)
+}
+
+// expectPX records that we sent p a GRAFT for topic, so that PX in p's response
+// is acted on. The window is GraftFloodThreshold, the time within which a well
+// behaved peer answers a GRAFT.
+func (gs *GossipSubRouter) expectPX(p peer.ID, topic string) {
+	topics, ok := gs.pxPending[p]
+	if !ok {
+		topics = make(map[string]time.Time)
+		gs.pxPending[p] = topics
+	}
+	topics[topic] = time.Now().Add(gs.params.GraftFloodThreshold)
+}
+
+// consumePX reports whether PX from p for topic answers a GRAFT we sent, and
+// clears that expectation.
+func (gs *GossipSubRouter) consumePX(p peer.ID, topic string) bool {
+	topics, ok := gs.pxPending[p]
+	if !ok {
+		return false
+	}
+	expire, ok := topics[topic]
+	if !ok {
+		return false
+	}
+	delete(topics, topic)
+	if len(topics) == 0 {
+		delete(gs.pxPending, p)
+	}
+	return time.Now().Before(expire)
 }
 
 func (gs *GossipSubRouter) sendPrune(p peer.ID, topic string, isUnsubscribe bool) {
@@ -2006,11 +2098,6 @@ func (gs *GossipSubRouter) heartbeat() {
 	gs.extensions.Heartbeat()
 }
 
-// iwantLedger records, per peer, the outstanding IWANT we sent that peer for a
-// message ID. An expired entry no longer counts against MaxIWantsPerMessageID
-// and the peer may be asked again.
-type iwantLedger map[peer.ID]iwantAsk
-
 // iwantAsk is one outstanding IWANT: when it was sent and when it expires. The
 // expiry is snapshotted at send time so a later change to a peer's estimate
 // does not move the deadline of a request already in flight.
@@ -2021,12 +2108,12 @@ type iwantAsk struct {
 
 // iwantState is the outstanding-request state for a single message ID.
 type iwantState struct {
-	firstIHaveAt time.Time   // when the first IHAVE for this message arrived
-	askedAt      iwantLedger // peers with an outstanding IWANT
+	firstIHaveAt time.Time            // when the first IHAVE for this message arrived
+	askedAt      map[peer.ID]iwantAsk // peers with an outstanding IWANT
 }
 
 // expireAsks drops asks whose horizon has passed, freeing their slots.
-func (gs *GossipSubRouter) expireAsks(ledger iwantLedger, now time.Time) {
+func (gs *GossipSubRouter) expireAsks(ledger map[peer.ID]iwantAsk, now time.Time) {
 	for ap, ask := range ledger {
 		if !now.Before(ask.expiresAt) {
 			delete(ledger, ap)
@@ -2068,23 +2155,22 @@ func (gs *GossipSubRouter) recordIWant(mid string, p peer.ID, now time.Time) {
 		gs.outstandingIWants[mid] = st
 	}
 	if st.askedAt == nil {
-		st.askedAt = make(iwantLedger)
+		st.askedAt = make(map[peer.ID]iwantAsk)
 	}
 	st.askedAt[p] = iwantAsk{sentAt: now, expiresAt: now.Add(gs.iwantHorizon(p))}
 }
 
-// fulfillIWant clears any outstanding IWANTs for a message once it has been
-// received and validated, and feeds the delivering peer's response time into
-// the adaptive-horizon estimate when that is enabled.
-func (gs *GossipSubRouter) fulfillIWant(msg *Message) {
-	mid := gs.p.idGen.ID(msg)
+// clearIWants clears any outstanding IWANTs for a message once it has been
+// received and validated, and feeds the response time of the peer that
+// delivered it into the adaptive-horizon estimate when that is enabled.
+func (gs *GossipSubRouter) clearIWants(mid string, from peer.ID) {
 	st := gs.outstandingIWants[mid]
 	if st == nil {
 		return
 	}
 	if gs.params.IWantAdaptiveHorizon {
-		if ask, ok := st.askedAt[msg.ReceivedFrom]; ok {
-			gs.observeIWantRTT(msg.ReceivedFrom, time.Since(ask.sentAt))
+		if ask, ok := st.askedAt[from]; ok {
+			gs.observeIWantRTT(from, time.Since(ask.sentAt))
 		}
 	}
 	delete(gs.outstandingIWants, mid)
@@ -2246,6 +2332,18 @@ func (gs *GossipSubRouter) clearBackoff() {
 			delete(gs.backoff, topic)
 		}
 	}
+	// This only frees memory: consumePX checks the expiry itself, so an expired
+	// entry that is still here doesn't get its PX accepted.
+	for p, topics := range gs.pxPending {
+		for topic, expire := range topics {
+			if expire.Before(now) {
+				delete(topics, topic)
+			}
+		}
+		if len(topics) == 0 {
+			delete(gs.pxPending, p)
+		}
+	}
 }
 
 func (gs *GossipSubRouter) directConnect() {
@@ -2282,6 +2380,10 @@ func (gs *GossipSubRouter) sendGraftPrune(tograft, toprune map[peer.ID][]string,
 			// iteration of the slice.
 			copiedID := topic
 			graft = append(graft, &pb.ControlGraft{TopicID: &copiedID})
+		}
+
+		for _, topic := range topics {
+			gs.expectPX(p, topic)
 		}
 
 		var prune []*pb.ControlPrune

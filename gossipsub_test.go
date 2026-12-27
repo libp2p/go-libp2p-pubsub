@@ -1610,7 +1610,12 @@ func TestGossipsubFloodPublish(t *testing.T) {
 			subs = append(subs, sub)
 		}
 
-		time.Sleep(time.Second)
+		// Flood publish only sends to peers currently in the topic map. With
+		// simlibp2p latency, a fixed sleep can resume before subscription
+		// RPCs are applied, so wait until the hub sees every leaf.
+		for len(psubs[0].ListPeers("test")) < len(hosts)-1 {
+			time.Sleep(10 * time.Millisecond)
+		}
 
 		// send a message from the star and assert it was received
 		for i := range 20 {
@@ -3357,6 +3362,7 @@ func (m *mockRawTracer) Prune(p peer.ID, topic string)                    {}
 func (m *mockRawTracer) RejectMessage(msg *Message, reason string)        {}
 func (m *mockRawTracer) OnClosedOutboundStream(p peer.ID)                 {}
 func (m *mockRawTracer) SendRPC(rpc *RPC, p peer.ID)                      {}
+func (m *mockRawTracer) SendRPCCompleted(*RPC, peer.ID, time.Duration)    {}
 func (m *mockRawTracer) ThrottlePeer(p peer.ID)                           {}
 func (m *mockRawTracer) UndeliverableMessage(msg *Message)                {}
 func (m *mockRawTracer) ValidateMessage(msg *Message)                     {}
@@ -6076,98 +6082,147 @@ func TestGossipsubDuplicatePublishDeliveredOnce(t *testing.T) {
 	})
 }
 
-func TestGossipsubLimitIWANT(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	hosts := getDefaultHosts(t, 3)
-	denseConnect(t, hosts)
+func TestGossipsubHandleGraftDeduplicatesPrunes(t *testing.T) {
+	topicA := "topic-a"
+	topicB := "topic-b"
+	unknownTopic := "unknown-topic"
+	remote := peer.ID("remote-peer")
 
-	psubs := make([]*PubSub, 3)
-
-	defaultParams := DefaultGossipSubParams()
-	defaultParams.MaxIWantsPerMessageID = 1
-	// The budget refills IWantFollowupTime after the last request.
-	defaultParams.IWantFollowupTime = 2 * time.Second
-	// Push the heartbeat far out to show the refill is window-driven, not
-	// heartbeat-driven.
-	defaultParams.HeartbeatInitialDelay = 10 * time.Second
-	defaultParams.HeartbeatInterval = time.Second
-
-	psubs[0] = getGossipsub(ctx, hosts[0], WithGossipSubParams(defaultParams))
-
-	var iwantsRecvd atomic.Int32
-
-	copy(psubs[1:], getGossipsubs(ctx, hosts[1:], WithRawTracer(&mockRawTracer{
-		onRecvRPC: func(rpc *RPC) {
-			if len(rpc.GetControl().GetIwant()) > 0 {
-				iwantsRecvd.Add(1)
-			}
+	gs := &GossipSubRouter{
+		p: &PubSub{
+			peerFilter: func(peer.ID, string) bool { return true },
 		},
-	})))
-
-	topicString := "foobar"
-	for _, ps := range psubs {
-		topic, err := ps.Join(topicString)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		_, err = topic.Subscribe()
-		if err != nil {
-			t.Fatal(err)
-		}
+		params: DefaultGossipSubParams(),
+		mesh: map[string]map[peer.ID]struct{}{
+			topicA: {},
+			topicB: {},
+		},
+		backoff: map[string]map[peer.ID]time.Time{
+			topicA: {remote: time.Now().Add(time.Minute)},
+			topicB: {remote: time.Now().Add(time.Minute)},
+		},
+		direct:   map[peer.ID]struct{}{},
+		outbound: map[peer.ID]bool{},
+		peers:    map[peer.ID]protocol.ID{remote: GossipSubID_v11},
+		feature:  GossipSubDefaultFeatures,
+		logger:   slog.Default(),
+		tracer:   &pubsubTracer{},
 	}
-	time.Sleep(2 * time.Second)
 
-	publishIWant := func() {
-		psubs[1].eval <- func() {
-			psubs[1].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
-				RPC: pb.RPC{
-					Control: &pb.ControlMessage{
-						Ihave: []*pb.ControlIHave{
-							{
-								TopicID:    &topicString,
-								MessageIDs: []string{"1"},
+	grafts := make([]*pb.ControlGraft, 0, 2001)
+	for range 1000 {
+		grafts = append(grafts, &pb.ControlGraft{TopicID: proto.String(topicA)})
+	}
+	for range 1000 {
+		grafts = append(grafts, &pb.ControlGraft{TopicID: proto.String(topicB)})
+	}
+	grafts = append(grafts, &pb.ControlGraft{TopicID: proto.String(unknownTopic)})
+
+	prunes := gs.handleGraft(remote, &pb.ControlMessage{Graft: grafts})
+	if len(prunes) != 2 {
+		t.Fatalf("expected 2 deduplicated PRUNEs (one per joined topic), got %d", len(prunes))
+	}
+	got := []string{prunes[0].GetTopicID(), prunes[1].GetTopicID()}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{topicA, topicB}) {
+		t.Fatalf("unexpected PRUNE topics: %v", got)
+	}
+}
+
+func TestGossipsubLimitIWANT(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 3)
+		denseConnect(t, hosts)
+
+		psubs := make([]*PubSub, 3)
+
+		defaultParams := DefaultGossipSubParams()
+		defaultParams.MaxIWantsPerMessageID = 1
+		// The budget refills IWantFollowupTime after the last request.
+		defaultParams.IWantFollowupTime = 2 * time.Second
+		// Push the heartbeat far out to show the refill is window-driven, not
+		// heartbeat-driven.
+		defaultParams.HeartbeatInitialDelay = 10 * time.Second
+		defaultParams.HeartbeatInterval = time.Second
+
+		psubs[0] = getGossipsub(ctx, hosts[0], WithGossipSubParams(defaultParams))
+
+		var iwantsRecvd atomic.Int32
+
+		copy(psubs[1:], getGossipsubs(ctx, hosts[1:], WithRawTracer(&mockRawTracer{
+			onRecvRPC: func(rpc *RPC) {
+				if len(rpc.GetControl().GetIwant()) > 0 {
+					iwantsRecvd.Add(1)
+				}
+			},
+		})))
+
+		topicString := "foobar"
+		for _, ps := range psubs {
+			topic, err := ps.Join(topicString)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = topic.Subscribe()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(2 * time.Second)
+
+		publishIWant := func() {
+			psubs[1].eval <- func() {
+				psubs[1].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
+					RPC: pb.RPC{
+						Control: &pb.ControlMessage{
+							Ihave: []*pb.ControlIHave{
+								{
+									TopicID:    &topicString,
+									MessageIDs: []string{"1"},
+								},
 							},
 						},
 					},
-				},
-			}, false)
-		}
+				}, false)
+			}
 
-		psubs[2].eval <- func() {
-			psubs[2].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
-				RPC: pb.RPC{
-					Control: &pb.ControlMessage{
-						Ihave: []*pb.ControlIHave{
-							{
-								TopicID:    &topicString,
-								MessageIDs: []string{"1"},
+			psubs[2].eval <- func() {
+				psubs[2].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
+					RPC: pb.RPC{
+						Control: &pb.ControlMessage{
+							Ihave: []*pb.ControlIHave{
+								{
+									TopicID:    &topicString,
+									MessageIDs: []string{"1"},
+								},
 							},
 						},
 					},
-				},
-			}, false)
+				}, false)
+			}
 		}
-	}
 
-	publishIWant()
-	time.Sleep(time.Second)
+		publishIWant()
+		time.Sleep(time.Second)
 
-	if iwantsRecvd.Swap(0) != 1 {
-		t.Fatal("Expected exactly 1 IWANT due to limits")
-	}
+		if iwantsRecvd.Swap(0) != 1 {
+			t.Fatal("Expected exactly 1 IWANT due to limits")
+		}
 
-	// Wait for the follow-up window to expire and refill the budget; no
-	// heartbeat fires within this test.
-	time.Sleep(2 * time.Second)
+		// Wait for the follow-up window to expire and refill the budget; no
+		// heartbeat fires within this test.
+		time.Sleep(2 * time.Second)
 
-	publishIWant()
-	time.Sleep(time.Second)
+		publishIWant()
+		time.Sleep(time.Second)
 
-	if iwantsRecvd.Swap(0) != 1 {
-		t.Fatal("Expected exactly 1 IWANT due to limits")
-	}
+		if iwantsRecvd.Swap(0) != 1 {
+			t.Fatal("Expected exactly 1 IWANT due to limits")
+		}
+	})
 }
 
 func TestIWantPerPeerLimit(t *testing.T) {
@@ -6187,6 +6242,10 @@ func TestIWantPerPeerLimit(t *testing.T) {
 		t.Fatal("p1 should be admitted")
 	}
 	gs.recordIWant(mid, p1, base)
+	// A peer with a live ask is not asked again, even with a free slot.
+	if gs.canRequestIWant(mid, p1, base) {
+		t.Fatal("p1 should not be re-asked while its ask is live")
+	}
 	half := base.Add(500 * time.Millisecond)
 	if !gs.canRequestIWant(mid, p2, half) {
 		t.Fatal("p2 should be admitted")
@@ -6196,10 +6255,6 @@ func TestIWantPerPeerLimit(t *testing.T) {
 	// A third distinct peer is over the limit.
 	if gs.canRequestIWant(mid, p3, half) {
 		t.Fatal("p3 should be refused at the limit")
-	}
-	// A peer with a live ask is not asked again.
-	if gs.canRequestIWant(mid, p1, half) {
-		t.Fatal("p1 should not be re-asked while its ask is live")
 	}
 
 	// At base+followup, p1's ask has expired but p2's (sent later) has not, so
