@@ -6130,103 +6130,105 @@ func TestGossipsubHandleGraftDeduplicatesPrunes(t *testing.T) {
 }
 
 func TestGossipsubLimitIWANT(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	hosts := getDefaultHosts(t, 3)
-	denseConnect(t, hosts)
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 3)
+		denseConnect(t, hosts)
 
-	psubs := make([]*PubSub, 3)
+		psubs := make([]*PubSub, 3)
 
-	defaultParams := DefaultGossipSubParams()
-	defaultParams.MaxIWantsPerMessageID = 1
-	// The budget refills IWantFollowupTime after the last request.
-	defaultParams.IWantFollowupTime = 2 * time.Second
-	// Push the heartbeat far out to show the refill is window-driven, not
-	// heartbeat-driven.
-	defaultParams.HeartbeatInitialDelay = 10 * time.Second
-	defaultParams.HeartbeatInterval = time.Second
+		defaultParams := DefaultGossipSubParams()
+		defaultParams.MaxIWantsPerMessageID = 1
+		// The budget refills IWantFollowupTime after the last request.
+		defaultParams.IWantFollowupTime = 2 * time.Second
+		// Push the heartbeat far out to show the refill is window-driven, not
+		// heartbeat-driven.
+		defaultParams.HeartbeatInitialDelay = 10 * time.Second
+		defaultParams.HeartbeatInterval = time.Second
 
-	psubs[0] = getGossipsub(ctx, hosts[0], WithGossipSubParams(defaultParams))
+		psubs[0] = getGossipsub(ctx, hosts[0], WithGossipSubParams(defaultParams))
 
-	var iwantsRecvd atomic.Int32
+		var iwantsRecvd atomic.Int32
 
-	copy(psubs[1:], getGossipsubs(ctx, hosts[1:], WithRawTracer(&mockRawTracer{
-		onRecvRPC: func(rpc *RPC) {
-			if len(rpc.GetControl().GetIwant()) > 0 {
-				iwantsRecvd.Add(1)
+		copy(psubs[1:], getGossipsubs(ctx, hosts[1:], WithRawTracer(&mockRawTracer{
+			onRecvRPC: func(rpc *RPC) {
+				if len(rpc.GetControl().GetIwant()) > 0 {
+					iwantsRecvd.Add(1)
+				}
+			},
+		})))
+
+		topicString := "foobar"
+		for _, ps := range psubs {
+			topic, err := ps.Join(topicString)
+			if err != nil {
+				t.Fatal(err)
 			}
-		},
-	})))
 
-	topicString := "foobar"
-	for _, ps := range psubs {
-		topic, err := ps.Join(topicString)
-		if err != nil {
-			t.Fatal(err)
+			_, err = topic.Subscribe()
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
+		time.Sleep(2 * time.Second)
 
-		_, err = topic.Subscribe()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	time.Sleep(2 * time.Second)
-
-	publishIWant := func() {
-		psubs[1].eval <- func() {
-			psubs[1].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
-				RPC: pb.RPC{
-					Control: &pb.ControlMessage{
-						Ihave: []*pb.ControlIHave{
-							{
-								TopicID:    &topicString,
-								MessageIDs: []string{"1"},
+		publishIWant := func() {
+			psubs[1].eval <- func() {
+				psubs[1].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
+					RPC: pb.RPC{
+						Control: &pb.ControlMessage{
+							Ihave: []*pb.ControlIHave{
+								{
+									TopicID:    &topicString,
+									MessageIDs: []string{"1"},
+								},
 							},
 						},
 					},
-				},
-			}, false)
-		}
+				}, false)
+			}
 
-		psubs[2].eval <- func() {
-			psubs[2].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
-				RPC: pb.RPC{
-					Control: &pb.ControlMessage{
-						Ihave: []*pb.ControlIHave{
-							{
-								TopicID:    &topicString,
-								MessageIDs: []string{"1"},
+			psubs[2].eval <- func() {
+				psubs[2].rt.(*GossipSubRouter).sendRPC(hosts[0].ID(), &RPC{
+					RPC: pb.RPC{
+						Control: &pb.ControlMessage{
+							Ihave: []*pb.ControlIHave{
+								{
+									TopicID:    &topicString,
+									MessageIDs: []string{"1"},
+								},
 							},
 						},
 					},
-				},
-			}, false)
+				}, false)
+			}
 		}
-	}
 
-	publishIWant()
-	time.Sleep(time.Second)
+		publishIWant()
+		time.Sleep(time.Second)
 
-	if iwantsRecvd.Swap(0) != 1 {
-		t.Fatal("Expected exactly 1 IWANT due to limits")
-	}
+		if iwantsRecvd.Swap(0) != 1 {
+			t.Fatal("Expected exactly 1 IWANT due to limits")
+		}
 
-	// Wait for the follow-up window to expire and refill the budget; no
-	// heartbeat fires within this test.
-	time.Sleep(2 * time.Second)
+		// Wait for the follow-up window to expire and refill the budget; no
+		// heartbeat fires within this test.
+		time.Sleep(2 * time.Second)
 
-	publishIWant()
-	time.Sleep(time.Second)
+		publishIWant()
+		time.Sleep(time.Second)
 
-	if iwantsRecvd.Swap(0) != 1 {
-		t.Fatal("Expected exactly 1 IWANT due to limits")
-	}
+		if iwantsRecvd.Swap(0) != 1 {
+			t.Fatal("Expected exactly 1 IWANT due to limits")
+		}
+	})
 }
 
 func TestIWantPerPeerLimit(t *testing.T) {
 	gs := &GossipSubRouter{
 		params:            DefaultGossipSubParams(),
-		outstandingIWants: make(map[string]iwantLedger),
+		outstandingIWants: make(map[string]map[peer.ID]time.Time),
 	}
 	gs.params.MaxIWantsPerMessageID = 2
 	gs.params.IWantFollowupTime = time.Second
@@ -6240,6 +6242,10 @@ func TestIWantPerPeerLimit(t *testing.T) {
 		t.Fatal("p1 should be admitted")
 	}
 	gs.recordIWant(mid, p1, base)
+	// A peer with a live ask is not asked again, even with a free slot.
+	if gs.canRequestIWant(mid, p1, base) {
+		t.Fatal("p1 should not be re-asked while its ask is live")
+	}
 	half := base.Add(500 * time.Millisecond)
 	if !gs.canRequestIWant(mid, p2, half) {
 		t.Fatal("p2 should be admitted")
@@ -6249,10 +6255,6 @@ func TestIWantPerPeerLimit(t *testing.T) {
 	// A third distinct peer is over the limit.
 	if gs.canRequestIWant(mid, p3, half) {
 		t.Fatal("p3 should be refused at the limit")
-	}
-	// A peer with a live ask is not asked again.
-	if gs.canRequestIWant(mid, p1, half) {
-		t.Fatal("p1 should not be re-asked while its ask is live")
 	}
 
 	// At base+followup, p1's ask has expired but p2's (sent later) has not, so
@@ -6276,7 +6278,7 @@ func TestIWantNoPhantomOnTruncation(t *testing.T) {
 	// passes the check but is dropped by truncation must leave no ledger entry.
 	gs := &GossipSubRouter{
 		params:            DefaultGossipSubParams(),
-		outstandingIWants: make(map[string]iwantLedger),
+		outstandingIWants: make(map[string]map[peer.ID]time.Time),
 	}
 	gs.params.MaxIWantsPerMessageID = 1
 	now := time.Now()
