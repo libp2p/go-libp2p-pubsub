@@ -1610,7 +1610,12 @@ func TestGossipsubFloodPublish(t *testing.T) {
 			subs = append(subs, sub)
 		}
 
-		time.Sleep(time.Second)
+		// Flood publish only sends to peers currently in the topic map. With
+		// simlibp2p latency, a fixed sleep can resume before subscription
+		// RPCs are applied, so wait until the hub sees every leaf.
+		for len(psubs[0].ListPeers("test")) < len(hosts)-1 {
+			time.Sleep(10 * time.Millisecond)
+		}
 
 		// send a message from the star and assert it was received
 		for i := range 20 {
@@ -3357,6 +3362,7 @@ func (m *mockRawTracer) Prune(p peer.ID, topic string)                    {}
 func (m *mockRawTracer) RejectMessage(msg *Message, reason string)        {}
 func (m *mockRawTracer) OnClosedOutboundStream(p peer.ID)                 {}
 func (m *mockRawTracer) SendRPC(rpc *RPC, p peer.ID)                      {}
+func (m *mockRawTracer) SendRPCCompleted(*RPC, peer.ID, time.Duration)    {}
 func (m *mockRawTracer) ThrottlePeer(p peer.ID)                           {}
 func (m *mockRawTracer) UndeliverableMessage(msg *Message)                {}
 func (m *mockRawTracer) ValidateMessage(msg *Message)                     {}
@@ -6074,6 +6080,53 @@ func TestGossipsubDuplicatePublishDeliveredOnce(t *testing.T) {
 			assertNeverReceives(t, subs[i], time.Second)
 		}
 	})
+}
+
+func TestGossipsubHandleGraftDeduplicatesPrunes(t *testing.T) {
+	topicA := "topic-a"
+	topicB := "topic-b"
+	unknownTopic := "unknown-topic"
+	remote := peer.ID("remote-peer")
+
+	gs := &GossipSubRouter{
+		p: &PubSub{
+			peerFilter: func(peer.ID, string) bool { return true },
+		},
+		params: DefaultGossipSubParams(),
+		mesh: map[string]map[peer.ID]struct{}{
+			topicA: {},
+			topicB: {},
+		},
+		backoff: map[string]map[peer.ID]time.Time{
+			topicA: {remote: time.Now().Add(time.Minute)},
+			topicB: {remote: time.Now().Add(time.Minute)},
+		},
+		direct:   map[peer.ID]struct{}{},
+		outbound: map[peer.ID]bool{},
+		peers:    map[peer.ID]protocol.ID{remote: GossipSubID_v11},
+		feature:  GossipSubDefaultFeatures,
+		logger:   slog.Default(),
+		tracer:   &pubsubTracer{},
+	}
+
+	grafts := make([]*pb.ControlGraft, 0, 2001)
+	for range 1000 {
+		grafts = append(grafts, &pb.ControlGraft{TopicID: proto.String(topicA)})
+	}
+	for range 1000 {
+		grafts = append(grafts, &pb.ControlGraft{TopicID: proto.String(topicB)})
+	}
+	grafts = append(grafts, &pb.ControlGraft{TopicID: proto.String(unknownTopic)})
+
+	prunes := gs.handleGraft(remote, &pb.ControlMessage{Graft: grafts})
+	if len(prunes) != 2 {
+		t.Fatalf("expected 2 deduplicated PRUNEs (one per joined topic), got %d", len(prunes))
+	}
+	got := []string{prunes[0].GetTopicID(), prunes[1].GetTopicID()}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{topicA, topicB}) {
+		t.Fatalf("unexpected PRUNE topics: %v", got)
+	}
 }
 
 func TestGossipsubLimitIWANT(t *testing.T) {

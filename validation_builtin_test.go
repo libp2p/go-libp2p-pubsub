@@ -155,6 +155,149 @@ func TestBasicSeqnoValidatorReplay(t *testing.T) {
 	})
 }
 
+type scriptedPeerMetadataStore struct {
+	responses [][]byte
+	gets      int
+	puts      int
+	lastPut   []byte
+}
+
+func (s *scriptedPeerMetadataStore) Get(_ context.Context, _ peer.ID) ([]byte, error) {
+	idx := s.gets
+	s.gets++
+	if idx < len(s.responses) {
+		return s.responses[idx], nil
+	}
+	if s.lastPut != nil {
+		return s.lastPut, nil
+	}
+	return nil, nil
+}
+
+func (s *scriptedPeerMetadataStore) Put(_ context.Context, _ peer.ID, v []byte) error {
+	s.puts++
+	s.lastPut = append([]byte(nil), v...)
+	return nil
+}
+
+func TestBasicSeqnoValidatorWidths(t *testing.T) {
+	ctx := context.Background()
+	author := peer.ID("author-peer")
+	encodeUint64 := func(v uint64) []byte {
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint64(b, v)
+		return b
+	}
+	makeMsg := func(seqno []byte) *Message {
+		return &Message{
+			Message: &pb.Message{
+				From:  []byte(author),
+				Seqno: seqno,
+			},
+		}
+	}
+
+	t.Run("invalid message seqno lengths are ignored without store access", func(t *testing.T) {
+		invalid := [][]byte{
+			nil,
+			{},
+			{1},
+			{1, 2, 3, 4},
+			{1, 2, 3, 4, 5, 6, 7},
+			{0, 0, 0, 0, 0, 0, 0, 1, 9},
+			bytes.Repeat([]byte{1}, 16),
+		}
+		for _, seqno := range invalid {
+			store := &scriptedPeerMetadataStore{}
+			val := NewBasicSeqnoValidator(store, slog.Default())
+			if res := val(ctx, author, makeMsg(seqno)); res != ValidationIgnore {
+				t.Fatalf("seqno len %d: expected ValidationIgnore, got %v", len(seqno), res)
+			}
+			if store.gets != 0 || store.puts != 0 {
+				t.Fatalf("seqno len %d: expected no store access, got gets=%d puts=%d", len(seqno), store.gets, store.puts)
+			}
+		}
+	})
+
+	t.Run("invalid stored nonce lengths on first read are ignored without write", func(t *testing.T) {
+		invalidStored := [][]byte{
+			{1},
+			{1, 2, 3, 4, 5, 6, 7},
+			{0, 0, 0, 0, 0, 0, 0, 1, 2},
+			bytes.Repeat([]byte{1}, 16),
+		}
+		for _, stored := range invalidStored {
+			store := &scriptedPeerMetadataStore{responses: [][]byte{stored}}
+			val := NewBasicSeqnoValidator(store, slog.Default())
+			if res := val(ctx, author, makeMsg(encodeUint64(10))); res != ValidationIgnore {
+				t.Fatalf("stored len %d: expected ValidationIgnore, got %v", len(stored), res)
+			}
+			if store.gets != 1 || store.puts != 0 {
+				t.Fatalf("stored len %d: expected gets=1 puts=0, got gets=%d puts=%d", len(stored), store.gets, store.puts)
+			}
+		}
+	})
+
+	t.Run("invalid stored nonce lengths on second read under lock are ignored without write", func(t *testing.T) {
+		invalidStored := [][]byte{
+			{1},
+			{1, 2, 3, 4, 5, 6, 7},
+			{0, 0, 0, 0, 0, 0, 0, 1, 2},
+			bytes.Repeat([]byte{1}, 16),
+		}
+		for _, stored := range invalidStored {
+			// First Get returns empty (absent), second Get under exclusive lock returns malformed nonce.
+			store := &scriptedPeerMetadataStore{responses: [][]byte{nil, stored}}
+			val := NewBasicSeqnoValidator(store, slog.Default())
+			if res := val(ctx, author, makeMsg(encodeUint64(10))); res != ValidationIgnore {
+				t.Fatalf("second-read stored len %d: expected ValidationIgnore, got %v", len(stored), res)
+			}
+			if store.gets != 2 || store.puts != 0 {
+				t.Fatalf("second-read stored len %d: expected gets=2 puts=0, got gets=%d puts=%d", len(stored), store.gets, store.puts)
+			}
+		}
+	})
+
+	t.Run("normal acceptance, advancement, zero seqno, and replay suppression", func(t *testing.T) {
+		store := &scriptedPeerMetadataStore{}
+		val := NewBasicSeqnoValidator(store, slog.Default())
+
+		// Zero 8-byte seqno is ignored (not greater than initial nonce 0).
+		if res := val(ctx, author, makeMsg(encodeUint64(0))); res != ValidationIgnore {
+			t.Fatalf("seqno 0: expected ValidationIgnore, got %v", res)
+		}
+		if store.puts != 0 {
+			t.Fatalf("seqno 0: expected 0 puts, got %d", store.puts)
+		}
+
+		// Valid seqno 5 advances stored nonce.
+		if res := val(ctx, author, makeMsg(encodeUint64(5))); res != ValidationAccept {
+			t.Fatalf("seqno 5: expected ValidationAccept, got %v", res)
+		}
+		if store.puts != 1 || !bytes.Equal(store.lastPut, encodeUint64(5)) {
+			t.Fatalf("seqno 5: unexpected store state puts=%d lastPut=%x", store.puts, store.lastPut)
+		}
+
+		// Replay of equal and lower seqnos is ignored without writes.
+		for _, replay := range []uint64{5, 4, 1} {
+			if res := val(ctx, author, makeMsg(encodeUint64(replay))); res != ValidationIgnore {
+				t.Fatalf("replay seqno %d: expected ValidationIgnore, got %v", replay, res)
+			}
+		}
+		if store.puts != 1 {
+			t.Fatalf("replays should not write: puts=%d", store.puts)
+		}
+
+		// Higher seqno 6 is accepted and stored.
+		if res := val(ctx, author, makeMsg(encodeUint64(6))); res != ValidationAccept {
+			t.Fatalf("seqno 6: expected ValidationAccept, got %v", res)
+		}
+		if store.puts != 2 || !bytes.Equal(store.lastPut, encodeUint64(6)) {
+			t.Fatalf("seqno 6: unexpected store state puts=%d lastPut=%x", store.puts, store.lastPut)
+		}
+	})
+}
+
 type mockPeerMetadataStore struct {
 	meta map[peer.ID][]byte
 }
