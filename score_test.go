@@ -684,7 +684,9 @@ func TestScoreRejectMessageDeliveries(t *testing.T) {
 		time.Sleep(1 * time.Millisecond)
 		ps.deliveries.gc()
 
-		// insert a new record in the message deliveries
+		// insert a new record in the message deliveries; throttling the first copy has no effect on it
+		ps.ValidateMessage(&msg)
+		ps.RejectMessage(&msg, RejectValidationThrottled)
 		ps.ValidateMessage(&msg)
 
 		// and reject the message after a duplciate has arrived
