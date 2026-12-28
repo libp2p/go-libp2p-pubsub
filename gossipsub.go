@@ -81,6 +81,8 @@ var (
 	GossipSubIWantFollowupTime                = 3 * time.Second
 	GossipSubIDontWantMessageThreshold        = 1024 // 1KB
 	GossipSubIDontWantMessageTTL              = 3    // 3 heartbeats
+
+	GossipSubMaxIWantsPerMessageID = 10
 )
 
 type checksum struct {
@@ -236,9 +238,11 @@ type GossipSubParams struct {
 	// MaxIDontWantMessages is the maximum number of IDONTWANT messages to accept from a peer within a heartbeat.
 	MaxIDontWantMessages int
 
-	// Time to wait for a message requested through IWANT following an IHAVE advertisement.
+	// Time to wait for a message requested through IWANT following an IHAVE advertisement,
+	// before a follow-up IWANT for it. Until then, the request counts against
+	// MaxIWantsPerMessageID and the same peer is not asked for the message again.
 	// If the message is not received within this window, a broken promise is declared and
-	// the router may apply bahavioural penalties.
+	// the router may apply behavioural penalties.
 	IWantFollowupTime time.Duration
 
 	// IDONTWANT is only sent for messages larger than the threshold. This should be greater than
@@ -248,6 +252,14 @@ type GossipSubParams struct {
 
 	// IDONTWANT is cleared when it's older than the TTL.
 	IDontWantMessageTTL int
+
+	// MaxIWantsPerMessageID is the maximum number of IWANT requests kept
+	// outstanding per message ID at once, spread across distinct peers. It
+	// bounds how many logically-live requests a single message can have, and so
+	// how many duplicate deliveries it tends to draw. An outstanding request
+	// expires IWantFollowupTime after it was sent, which frees a slot and lets
+	// the message be requested again without waiting for a heartbeat boundary.
+	MaxIWantsPerMessageID int
 }
 
 func (params *GossipSubParams) validate() error {
@@ -257,6 +269,14 @@ func (params *GossipSubParams) validate() error {
 
 	if !(params.Dscore <= params.Dhi) {
 		return fmt.Errorf("param Dscore=%d must be lower than or equal to  Dhi=%d", params.Dscore, params.Dhi)
+	}
+
+	if params.MaxIWantsPerMessageID <= 0 {
+		return fmt.Errorf("param MaxIWantsPerMessageID=%d must be positive", params.MaxIWantsPerMessageID)
+	}
+
+	if params.IWantFollowupTime <= 0 {
+		return fmt.Errorf("param IWantFollowupTime=%s must be positive", params.IWantFollowupTime)
 	}
 
 	// Bootstrappers set D=D_lo=D_hi=D_out=0
@@ -296,27 +316,28 @@ func NewGossipSubWithRouter(ctx context.Context, h host.Host, rt PubSubRouter, o
 func DefaultGossipSubRouter(h host.Host) *GossipSubRouter {
 	params := DefaultGossipSubParams()
 	rt := &GossipSubRouter{
-		peers:           make(map[peer.ID]protocol.ID),
-		mesh:            make(map[string]map[peer.ID]struct{}),
-		fanout:          make(map[string]map[peer.ID]struct{}),
-		lastpub:         make(map[string]int64),
-		gossip:          make(map[peer.ID][]*pb.ControlIHave),
-		control:         make(map[peer.ID]*pb.ControlMessage),
-		backoff:         make(map[string]map[peer.ID]time.Time),
-		pxPending:       make(map[peer.ID]map[string]time.Time),
-		peerhave:        make(map[peer.ID]int),
-		peerdontwant:    make(map[peer.ID]int),
-		unwanted:        make(map[peer.ID]map[checksum]int),
-		iasked:          make(map[peer.ID]int),
-		outbound:        make(map[peer.ID]bool),
-		connect:         make(chan connectInfo, params.MaxPendingConnections),
-		cab:             pstoremem.NewAddrBook(),
-		mcache:          NewMessageCache(params.HistoryGossip, params.HistoryLength),
-		protos:          GossipSubDefaultProtocols,
-		feature:         GossipSubDefaultFeatures,
-		tagTracer:       newTagTracer(h.ConnManager()),
-		params:          params,
-		reducePXRecords: defaultPXRecordReducer,
+		peers:             make(map[peer.ID]protocol.ID),
+		mesh:              make(map[string]map[peer.ID]struct{}),
+		fanout:            make(map[string]map[peer.ID]struct{}),
+		lastpub:           make(map[string]int64),
+		gossip:            make(map[peer.ID][]*pb.ControlIHave),
+		control:           make(map[peer.ID]*pb.ControlMessage),
+		backoff:           make(map[string]map[peer.ID]time.Time),
+		pxPending:         make(map[peer.ID]map[string]time.Time),
+		peerhave:          make(map[peer.ID]int),
+		peerdontwant:      make(map[peer.ID]int),
+		unwanted:          make(map[peer.ID]map[checksum]int),
+		iasked:            make(map[peer.ID]int),
+		outbound:          make(map[peer.ID]bool),
+		connect:           make(chan connectInfo, params.MaxPendingConnections),
+		cab:               pstoremem.NewAddrBook(),
+		mcache:            NewMessageCache(params.HistoryGossip, params.HistoryLength),
+		protos:            GossipSubDefaultProtocols,
+		feature:           GossipSubDefaultFeatures,
+		tagTracer:         newTagTracer(h.ConnManager()),
+		params:            params,
+		reducePXRecords:   defaultPXRecordReducer,
+		outstandingIWants: make(map[string]map[peer.ID]time.Time),
 	}
 
 	rt.extensions = newExtensionsState(PeerExtensions{}, func(p peer.ID) {
@@ -364,6 +385,8 @@ func DefaultGossipSubParams() GossipSubParams {
 		IDontWantMessageThreshold: GossipSubIDontWantMessageThreshold,
 		IDontWantMessageTTL:       GossipSubIDontWantMessageTTL,
 		SlowHeartbeatWarning:      0.1,
+
+		MaxIWantsPerMessageID: GossipSubMaxIWantsPerMessageID,
 	}
 }
 
@@ -635,6 +658,12 @@ type GossipSubRouter struct {
 	ignorePX bool
 	connect  chan connectInfo // px connection requests
 	cab      peerstore.AddrBook
+
+	// outstanding IWANTs per message ID, by peer and send time. Bounds how
+	// many distinct peers we ask for a given message at once. An entry older
+	// than IWantFollowupTime has expired: it no longer counts, and the peer may
+	// be asked again.
+	outstandingIWants map[string]map[peer.ID]time.Time
 
 	protos  []protocol.ID
 	feature GossipSubFeatureTest
@@ -984,6 +1013,7 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		return nil
 	}
 
+	now := time.Now()
 	iwant := make(map[string]struct{})
 	for _, ihave := range ctl.GetIhave() {
 		topic := ihave.GetTopicID()
@@ -1007,6 +1037,12 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			if gs.p.seenMessage(mid) {
 				continue
 			}
+
+			if !gs.canRequestIWant(mid, p, now) {
+				gs.logger.Debug("IHAVE: ignoring IHAVE; too many inflight IWANTs or peer already asked", "message", mid, "peer", p)
+				continue
+			}
+
 			iwant[mid] = struct{}{}
 		}
 	}
@@ -1033,6 +1069,12 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	// truncate to the messages we are actually asking for and update the iasked counter
 	iwantlst = iwantlst[:iask]
 	gs.iasked[p] += iask
+
+	// record the asks only for the messages we are actually sending, so a
+	// request dropped by truncation leaves no phantom entry in the ledger
+	for _, mid := range iwantlst {
+		gs.recordIWant(mid, p, now)
+	}
 
 	gs.gossipTracer.AddPromise(p, iwantlst)
 
@@ -1392,6 +1434,7 @@ func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishO
 	strategy := opts.Strategy
 	for _, msg := range messages {
 		msgID := gs.p.idGen.ID(msg)
+		gs.clearIWants(msgID)
 		for p, rpc := range gs.rpcs(msg) {
 			strategy.AddRPC(p, msgID, rpc)
 		}
@@ -1403,6 +1446,7 @@ func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishO
 }
 
 func (gs *GossipSubRouter) Publish(msg *Message) {
+	gs.clearIWants(gs.p.idGen.ID(msg))
 	for p, rpc := range gs.rpcs(msg) {
 		gs.sendRPC(p, rpc, false)
 	}
@@ -1752,6 +1796,9 @@ func (gs *GossipSubRouter) heartbeat() {
 	toprune := make(map[peer.ID][]string)
 	noPX := make(map[peer.ID]bool)
 
+	// drop expired outstanding IWANTs so their slots free up
+	gs.pruneOutstandingIWants()
+
 	// clean up expired backoffs
 	gs.clearBackoff()
 
@@ -2001,6 +2048,57 @@ func (gs *GossipSubRouter) heartbeat() {
 	gs.mcache.Shift()
 
 	gs.extensions.Heartbeat()
+}
+
+// expireAsks drops asks whose follow-up time has passed, freeing their slots.
+func (gs *GossipSubRouter) expireAsks(ledger map[peer.ID]time.Time, now time.Time) {
+	for ap, at := range ledger {
+		if now.Sub(at) >= gs.params.IWantFollowupTime {
+			delete(ledger, ap)
+		}
+	}
+}
+
+// canRequestIWant reports whether an IWANT for mid may be sent to p, expiring
+// stale asks first. It does not record the request; recordIWant does that once
+// the message survives per-peer truncation, so a request dropped by truncation
+// leaves no phantom entry in the ledger.
+func (gs *GossipSubRouter) canRequestIWant(mid string, p peer.ID, now time.Time) bool {
+	ledger := gs.outstandingIWants[mid]
+	if ledger == nil {
+		return true
+	}
+	gs.expireAsks(ledger, now)
+	if _, asked := ledger[p]; asked {
+		return false
+	}
+	return len(ledger) < gs.params.MaxIWantsPerMessageID
+}
+
+// recordIWant notes that an IWANT for mid was sent to p at now.
+func (gs *GossipSubRouter) recordIWant(mid string, p peer.ID, now time.Time) {
+	ledger := gs.outstandingIWants[mid]
+	if ledger == nil {
+		ledger = make(map[peer.ID]time.Time)
+		gs.outstandingIWants[mid] = ledger
+	}
+	ledger[p] = now
+}
+
+// clearIWants clears any outstanding IWANTs for a message once it has been
+// received and validated.
+func (gs *GossipSubRouter) clearIWants(mid string) {
+	delete(gs.outstandingIWants, mid)
+}
+
+func (gs *GossipSubRouter) pruneOutstandingIWants() {
+	now := time.Now()
+	for mid, ledger := range gs.outstandingIWants {
+		gs.expireAsks(ledger, now)
+		if len(ledger) == 0 {
+			delete(gs.outstandingIWants, mid)
+		}
+	}
 }
 
 func (gs *GossipSubRouter) clearIHaveCounters() {
