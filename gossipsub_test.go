@@ -4769,6 +4769,45 @@ func TestTestExtension(t *testing.T) {
 	})
 }
 
+func TestExtensionsAfterPeerUpgrade(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+
+		var received atomic.Bool
+		ps := getGossipsub(ctx, hosts[0], WithTestExtension(TestExtensionConfig{
+			OnReceiveTestExtension: func(peer.ID) { received.Store(true) },
+		}))
+		ps.rt.(*GossipSubRouter).extensions.reportMisbehavior = func(peer.ID) {
+			t.Error("the peer's first declaration of extensions was reported as misbehaviour")
+		}
+
+		oldCtx, stopOld := context.WithCancel(ctx)
+		defer stopOld()
+		old := getGossipsub(oldCtx, hosts[1], WithGossipSubProtocols([]protocol.ID{GossipSubID_v12}, GossipSubDefaultFeatures))
+		// With a subscription, the peer sends an RPC when it connects.
+		mustSubscribe(t, old, "test")
+		connect(t, hosts[0], hosts[1])
+		time.Sleep(time.Second)
+		assertPeerList(t, ps.ListPeers("test"), hosts[1].ID())
+
+		stopOld()
+		if err := hosts[1].Network().ClosePeer(hosts[0].ID()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+
+		getGossipsub(ctx, hosts[1], WithTestExtension(TestExtensionConfig{}))
+		connect(t, hosts[1], hosts[0])
+		time.Sleep(time.Second)
+
+		if !received.Load() {
+			t.Error("the peer's extension was not used")
+		}
+	})
+}
+
 type minimalTestPartialMessage struct {
 	Group []byte
 	Parts [2][]byte
