@@ -64,6 +64,29 @@ type RawTracer interface {
 	UndeliverableMessage(msg *Message)
 }
 
+// noopRawTracer is a RawTracer that does nothing. A tracer that needs only some of the methods can
+// embed it.
+type noopRawTracer struct{}
+
+var _ RawTracer = noopRawTracer{}
+
+func (noopRawTracer) OnNewOutboundStream(peer.ID, protocol.ID)      {}
+func (noopRawTracer) OnClosedOutboundStream(peer.ID)                {}
+func (noopRawTracer) Join(string)                                   {}
+func (noopRawTracer) Leave(string)                                  {}
+func (noopRawTracer) Graft(peer.ID, string)                         {}
+func (noopRawTracer) Prune(peer.ID, string)                         {}
+func (noopRawTracer) ValidateMessage(*Message)                      {}
+func (noopRawTracer) DeliverMessage(*Message)                       {}
+func (noopRawTracer) RejectMessage(*Message, string)                {}
+func (noopRawTracer) DuplicateMessage(*Message)                     {}
+func (noopRawTracer) ThrottlePeer(peer.ID)                          {}
+func (noopRawTracer) RecvRPC(*RPC)                                  {}
+func (noopRawTracer) SendRPC(*RPC, peer.ID)                         {}
+func (noopRawTracer) SendRPCCompleted(*RPC, peer.ID, time.Duration) {}
+func (noopRawTracer) DropRPC(*RPC, peer.ID)                         {}
+func (noopRawTracer) UndeliverableMessage(*Message)                 {}
+
 // pubsub tracer details
 type pubsubTracer struct {
 	tracer EventTracer

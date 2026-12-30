@@ -1,0 +1,306 @@
+package pubsub
+
+import (
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+)
+
+// requestTracker stores which peers offer the messages that the router still needs, so that it can
+// request each message from one of them at a time. An offer is an announcement (IHAVE) of one message
+// by one peer.
+//
+// The router picks the peers and sends the requests on its event loop (requestMessages). As a tracer,
+// the requestTracker sees when a request leaves the send queue, when it is dropped, and when a message
+// needs no more requests.
+type requestTracker struct {
+	noopRawTracer
+	gs *GossipSubRouter
+
+	sync.Mutex
+	messages map[string]*neededMessage
+	// number of offers stored for each peer
+	offers map[peer.ID]int
+	// peers whose full send queue dropped a request since the last heartbeat
+	full map[peer.ID]struct{}
+}
+
+type neededMessage struct {
+	offers map[peer.ID]*offer
+
+	// The last request: the peer that it went to, and when its window ends. The window starts once the
+	// request is sent, so windowEnd is zero while the request waits in the send queue.
+	asked     peer.ID
+	windowEnd time.Time
+}
+
+type offer struct {
+	topic     string
+	announced time.Time // the last IHAVE
+	requests  int       // number of requests sent to the peer
+	requested time.Time // the last one, or zero
+}
+
+// requested returns whether a request for the message is open.
+func (m *neededMessage) requested(now time.Time) bool {
+	return m.asked != "" && (m.windowEnd.IsZero() || now.Before(m.windowEnd))
+}
+
+func newRequestTracker(gs *GossipSubRouter) *requestTracker {
+	return &requestTracker{
+		gs:       gs,
+		messages: make(map[string]*neededMessage),
+		offers:   make(map[peer.ID]int),
+		full:     make(map[peer.ID]struct{}),
+	}
+}
+
+// addOffer stores that p announced a message, or renews its earlier offer.
+func (rt *requestTracker) addOffer(p peer.ID, topic, mid string) {
+	rt.Lock()
+	defer rt.Unlock()
+
+	m, ok := rt.messages[mid]
+	if ok {
+		if o, ok := m.offers[p]; ok {
+			o.topic, o.announced = topic, time.Now()
+			return
+		}
+	}
+	if rt.offers[p] >= rt.gs.params.MaxOffersPerPeer {
+		return
+	}
+	if !ok {
+		m = &neededMessage{offers: make(map[peer.ID]*offer)}
+		rt.messages[mid] = m
+	}
+	m.offers[p] = &offer{topic: topic, announced: time.Now()}
+	rt.offers[p]++
+}
+
+// offerTTL returns the time after which an offer is no longer used.
+func (rt *requestTracker) offerTTL() time.Duration {
+	params := &rt.gs.params
+	return min(params.OfferTTL, time.Duration(params.HistoryLength)*params.HeartbeatInterval)
+}
+
+func (rt *requestTracker) dropOffer(m *neededMessage, p peer.ID) {
+	delete(m.offers, p)
+	rt.offers[p]--
+	if rt.offers[p] == 0 {
+		delete(rt.offers, p)
+	}
+}
+
+// requestMessages requests each of the messages from one peer that offers it, unless a request for it
+// is open. The requests to one peer go out in one RPC. Only called from the event loop.
+func (gs *GossipSubRouter) requestMessages(mids []string) {
+	if len(mids) == 0 {
+		return
+	}
+
+	// a limit can stop some of the requests: don't favor any message
+	shuffleStrings(mids)
+
+	requests := make(map[peer.ID][]string)
+	for _, mid := range mids {
+		if p, ok := gs.requests.next(mid); ok {
+			requests[p] = append(requests[p], mid)
+		}
+	}
+
+	for p, mids := range requests {
+		iwant := []*pb.ControlIWant{{MessageIDs: mids}}
+		gs.sendRPC(p, rpcWithControl(nil, nil, iwant, nil, nil, nil), false)
+	}
+}
+
+// next chooses the peer that the message is requested from now, and records the request. It returns
+// false if there is nothing to request, or nobody to request it from.
+func (rt *requestTracker) next(mid string) (peer.ID, bool) {
+	gs := rt.gs
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	now := time.Now()
+	m, ok := rt.messages[mid]
+	if !ok || m.requested(now) || gs.p.seenMessage(mid) {
+		return "", false
+	}
+
+	// Peers that weren't asked yet come first, then the one asked longest ago. Among equal peers the
+	// order is random: if all routers preferred the same peers, these would get most of the requests.
+	peers := slices.Collect(maps.Keys(m.offers))
+	shufflePeers(peers)
+	slices.SortFunc(peers, func(a, b peer.ID) int {
+		return m.offers[a].requested.Compare(m.offers[b].requested)
+	})
+
+	for _, p := range peers {
+		o := m.offers[p]
+		_, joined := gs.mesh[o.topic]
+		_, connected := gs.peers[p] // false while the outbound stream isn't open yet
+		_, full := rt.full[p]
+		if !joined || !connected || full || !gs.p.peerFilter(p, o.topic) ||
+			now.Sub(o.announced) >= rt.offerTTL() ||
+			o.requests >= gs.params.GossipRetransmission || // the peer would ignore the request
+			gs.iasked[p] >= gs.params.MaxIHaveLength ||
+			gs.score.Score(p) < gs.gossipThreshold {
+			continue
+		}
+		gs.iasked[p]++
+		m.asked, m.windowEnd = p, time.Time{}
+		return p, true
+	}
+	return "", false
+}
+
+// expireOffers drops the old offers, and returns the messages that are left and for which no request is
+// open. The heartbeat requests them, because a limit that stopped a request may have been reset.
+func (rt *requestTracker) expireOffers() []string {
+	if rt == nil {
+		return nil
+	}
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	clear(rt.full)
+
+	now := time.Now()
+	ttl := rt.offerTTL()
+	var mids []string
+	for mid, m := range rt.messages {
+		for p, o := range m.offers {
+			if now.Sub(o.announced) >= ttl {
+				rt.dropOffer(m, p)
+			}
+		}
+		if m.requested(now) {
+			continue
+		}
+		if len(m.offers) == 0 {
+			delete(rt.messages, mid)
+			continue
+		}
+		mids = append(mids, mid)
+	}
+	return mids
+}
+
+// queuedRequests calls f for each message that rpc requests from p, and returns their IDs. The rpc has
+// just left the send queue, or didn't get into it.
+func (rt *requestTracker) queuedRequests(rpc *RPC, p peer.ID, f func(m *neededMessage)) []string {
+	var mids []string
+	for _, iwant := range rpc.GetControl().GetIwant() {
+		for _, mid := range iwant.GetMessageIDs() {
+			if m, ok := rt.messages[mid]; ok && m.asked == p && m.windowEnd.IsZero() {
+				f(m)
+				mids = append(mids, mid)
+			}
+		}
+	}
+	return mids
+}
+
+func (rt *requestTracker) requestAfter(d time.Duration, mids []string) {
+	if len(mids) == 0 {
+		return
+	}
+	rt.gs.runAfter(d, func() { rt.gs.requestMessages(mids) })
+}
+
+var _ RawTracer = (*requestTracker)(nil)
+
+// SendRPCCompleted starts the window of the requests in the RPC. From now on the peer can answer, so its
+// promise counts too.
+func (rt *requestTracker) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration) {
+	if len(rpc.GetControl().GetIwant()) == 0 {
+		return
+	}
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	now := time.Now()
+	window := rt.gs.params.IWantWindow
+	mids := rt.queuedRequests(rpc, p, func(m *neededMessage) {
+		m.windowEnd = now.Add(window)
+		if o, ok := m.offers[p]; ok {
+			o.requests++
+			o.requested = now
+		}
+	})
+	if len(mids) > 0 {
+		rt.gs.gossipTracer.AddPromise(p, mids)
+		rt.requestAfter(window, mids)
+	}
+}
+
+// DropRPC turns to the other offers for the messages that the RPC requested.
+func (rt *requestTracker) DropRPC(rpc *RPC, p peer.ID) {
+	if len(rpc.GetControl().GetIwant()) == 0 {
+		return
+	}
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	mids := rt.queuedRequests(rpc, p, func(m *neededMessage) { m.asked = "" })
+	if len(mids) > 0 {
+		rt.full[p] = struct{}{}
+		rt.requestAfter(0, mids)
+	}
+}
+
+// OnClosedOutboundStream drops the offers of a peer that is gone, and ends the requests to it.
+func (rt *requestTracker) OnClosedOutboundStream(p peer.ID) {
+	rt.Lock()
+	defer rt.Unlock()
+
+	var mids []string
+	for mid, m := range rt.messages {
+		if _, ok := m.offers[p]; ok {
+			rt.dropOffer(m, p)
+		}
+		if m.asked == p {
+			m.asked = ""
+			mids = append(mids, mid)
+		}
+	}
+	delete(rt.full, p) // it gets a new queue if it comes back
+	rt.requestAfter(0, mids)
+}
+
+// DeliverMessage drops the offers of a message that was accepted.
+func (rt *requestTracker) DeliverMessage(msg *Message) {
+	rt.forget(msg)
+}
+
+// RejectMessage drops the offers of a message that validation has rejected or ignored.
+func (rt *requestTracker) RejectMessage(msg *Message, reason string) {
+	switch reason {
+	case RejectValidationFailed, RejectValidationIgnored:
+		rt.forget(msg)
+	}
+}
+
+func (rt *requestTracker) forget(msg *Message) {
+	mid := rt.gs.p.idGen.ID(msg)
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	if m, ok := rt.messages[mid]; ok {
+		for p := range m.offers {
+			rt.dropOffer(m, p)
+		}
+		delete(rt.messages, mid)
+	}
+}

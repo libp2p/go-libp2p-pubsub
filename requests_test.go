@@ -1,0 +1,617 @@
+package pubsub
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+)
+
+const testWindow = 400 * time.Millisecond
+
+func requestParams() GossipSubParams {
+	params := DefaultGossipSubParams()
+	params.IWantWindow = testWindow
+	params.OfferTTL = 30 * time.Second
+	params.MaxOffersPerPeer = 100
+	return params
+}
+
+// fakePeer is a peer that subscribes to a topic, records the RPCs that it gets, and otherwise does
+// only what the test tells it to.
+type fakePeer struct {
+	host.Host
+	topic string
+	stop  context.CancelFunc
+
+	mu       sync.Mutex
+	write    func(*pb.RPC)
+	received []receivedRPC
+}
+
+type receivedRPC struct {
+	*pb.RPC
+	at time.Time
+}
+
+func newFakePeer(ctx context.Context, t *testing.T, h host.Host, topic string) *fakePeer {
+	f := &fakePeer{Host: h, topic: topic}
+	ctx, f.stop = context.WithCancel(ctx)
+	newMockGS(ctx, t, h, func(writeMsg func(*pb.RPC), rpc *pb.RPC) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.write == nil {
+			f.write = writeMsg
+			writeMsg(&pb.RPC{Subscriptions: []*pb.RPC_SubOpts{{Subscribe: proto.Bool(true), Topicid: &topic}}})
+		}
+		f.received = append(f.received, receivedRPC{proto.Clone(rpc).(*pb.RPC), time.Now()})
+	})
+	return f
+}
+
+func (f *fakePeer) disconnect() {
+	f.stop()
+	f.Close()
+}
+
+func (f *fakePeer) send(rpc *pb.RPC) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.write(rpc)
+}
+
+func (f *fakePeer) announce(mids ...string) {
+	f.send(&pb.RPC{Control: &pb.ControlMessage{Ihave: []*pb.ControlIHave{{TopicID: &f.topic, MessageIDs: mids}}}})
+}
+
+func (f *fakePeer) push(data ...string) {
+	rpc := &pb.RPC{}
+	for _, d := range data {
+		rpc.Publish = append(rpc.Publish, &pb.Message{Topic: &f.topic, Data: []byte(d)})
+	}
+	f.send(rpc)
+}
+
+// requests returns the times of the RPCs that requested the message.
+func (f *fakePeer) requests(mid string) (times []time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, rpc := range f.received {
+		for _, iwant := range rpc.GetControl().GetIwant() {
+			if slices.Contains(iwant.GetMessageIDs(), mid) {
+				times = append(times, rpc.at)
+			}
+		}
+	}
+	return times
+}
+
+// newNodeWithFakePeers returns a router that is subscribed to a topic and connected to n fake peers.
+// The ID of a message is its data.
+func newNodeWithFakePeers(ctx context.Context, t *testing.T, n int, opts ...Option) (*PubSub, []*fakePeer) {
+	const topic = "test"
+	hosts := getDefaultHosts(t, n+1)
+	opts = append([]Option{
+		WithMessageIdFn(func(m *pb.Message) string { return string(m.Data) }),
+		WithMessageSignaturePolicy(StrictNoSign),
+	}, opts...)
+	ps := getGossipsub(ctx, hosts[0], opts...)
+	mustSubscribe(t, ps, topic)
+	peers := make([]*fakePeer, n)
+	for i, h := range hosts[1:] {
+		peers[i] = newFakePeer(ctx, t, h, topic)
+		connect(t, hosts[0], h)
+	}
+	// let a heartbeat pass, so that the next one is a second away
+	time.Sleep(time.Second + 200*time.Millisecond)
+	return ps, peers
+}
+
+// storedRequests returns the number of messages and peers that the router stores for its requests.
+func storedRequests(ps *PubSub) (n int) {
+	withGSRouter(ps, func(gs *GossipSubRouter) {
+		gs.requests.Lock()
+		defer gs.requests.Unlock()
+		n = len(gs.requests.messages) + len(gs.requests.offers) + len(gs.requests.full)
+	})
+	return n
+}
+
+func TestRequestParams(t *testing.T) {
+	for name, change := range map[string]func(params *GossipSubParams){
+		"OfferTTL":         func(params *GossipSubParams) { params.OfferTTL = 0 },
+		"MaxOffersPerPeer": func(params *GossipSubParams) { params.MaxOffersPerPeer = 0 },
+		"IWantWindow":      func(params *GossipSubParams) { params.IWantWindow = -1 },
+	} {
+		params := requestParams()
+		change(&params)
+		if params.validate() == nil {
+			t.Errorf("expected an error for the wrong value of %s", name)
+		}
+	}
+}
+
+func TestRequestFromOneAnnouncerAtATime(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, peers := newNodeWithFakePeers(ctx, t, 3, WithGossipSubParams(requestParams()))
+
+		type request struct {
+			p  *fakePeer
+			at time.Time
+		}
+		requests := func() (all []request) {
+			for _, p := range peers {
+				for _, at := range p.requests("msg") {
+					all = append(all, request{p, at})
+				}
+			}
+			slices.SortFunc(all, func(a, b request) int { return a.at.Compare(b.at) })
+			return all
+		}
+
+		for _, p := range peers {
+			p.announce("msg")
+		}
+		time.Sleep(5*testWindow - 50*time.Millisecond)
+
+		// five windows, five requests: each peer once, then again in the same order
+		all := requests()
+		if len(all) != 5 {
+			t.Fatalf("expected 5 requests, got %d", len(all))
+		}
+		for i, r := range all[1:] {
+			if gap := r.at.Sub(all[i].at); gap < testWindow || gap > testWindow+20*time.Millisecond {
+				t.Errorf("expected request %d to be one window after the last one, not %s", i+1, gap)
+			}
+		}
+		if all[0].p == all[1].p || all[1].p == all[2].p || all[0].p == all[2].p {
+			t.Error("expected the first three requests to go to different peers")
+		}
+		if all[3].p != all[0].p || all[4].p != all[1].p {
+			t.Error("expected the next requests to go to the peers asked longest ago")
+		}
+
+		// no more requests once the message has arrived
+		all[4].p.push("msg")
+		time.Sleep(3 * testWindow)
+		if n := len(requests()); n != 5 {
+			t.Errorf("expected no requests after the message arrived, got %d", n-5)
+		}
+	})
+}
+
+// Among peers that are equal, the router picks at random.
+func TestRetriesGoToSeveralPeers(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, peers := newNodeWithFakePeers(ctx, t, 4, WithGossipSubParams(requestParams()))
+
+		mids := make([]string, 60)
+		for i := range mids {
+			mids[i] = fmt.Sprint(i)
+		}
+		for _, p := range peers {
+			p.announce(mids...)
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(testWindow)
+
+		// the first peer was asked for all messages
+		for i, p := range peers[1:] {
+			n := 0
+			for _, mid := range mids {
+				n += len(p.requests(mid))
+			}
+			if n == 0 || n == len(mids) {
+				t.Errorf("expected peer %d to be asked for some of the messages, got %d", i+1, n)
+			}
+		}
+	})
+}
+
+func TestRequestSamePeerAgain(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		params := requestParams()
+		_, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(params))
+
+		// the peer keeps announcing the message, and answers only so many requests for it
+		for range 10 {
+			peers[0].announce("msg")
+			time.Sleep(testWindow)
+		}
+		if n := len(peers[0].requests("msg")); n != params.GossipRetransmission {
+			t.Errorf("expected %d requests, got %d", params.GossipRetransmission, n)
+		}
+	})
+}
+
+func TestRequestAfterDisconnect(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+
+		peers[0].announce("msg")
+		time.Sleep(20 * time.Millisecond)
+		peers[1].announce("msg")
+		time.Sleep(20 * time.Millisecond)
+		peers[0].disconnect()
+		time.Sleep(20 * time.Millisecond)
+
+		if n := len(peers[0].requests("msg")); n != 1 {
+			t.Errorf("expected 1 request to the first announcer, got %d", n)
+		}
+		if n := len(peers[1].requests("msg")); n != 1 {
+			t.Errorf("expected 1 request to the other one as soon as the first is gone, got %d", n)
+		}
+
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[1].ID()] = newRpcQueue(0) }) // takes nothing
+		peers[1].announce("dropped")
+		time.Sleep(20 * time.Millisecond)
+		peers[1].disconnect()
+		time.Sleep(20 * time.Millisecond)
+		if n := storedRequests(ps); n != 2 {
+			t.Errorf("expected only the 2 messages to be stored without peers, got %d entries", n)
+		}
+		time.Sleep(time.Second)
+		if n := storedRequests(ps); n != 0 {
+			t.Errorf("expected nothing to be stored after a heartbeat without peers, got %d entries", n)
+		}
+	})
+}
+
+func TestRequestWaitsInSendQueue(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+
+		// nothing takes the RPCs out of this queue
+		stuck := newRpcQueue(10)
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[0].ID()] = stuck })
+
+		peers[0].announce("msg")
+		time.Sleep(20 * time.Millisecond)
+		peers[1].announce("msg")
+		time.Sleep(3 * testWindow)
+
+		if n := len(peers[1].requests("msg")); n != 0 {
+			t.Errorf("expected no other request while the first waits in the send queue, got %d", n)
+		}
+	})
+}
+
+func TestRequestDroppedByFullSendQueue(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+
+		var queue *rpcQueue
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			queue = gs.p.peers[peers[0].ID()]
+			gs.p.peers[peers[0].ID()] = newRpcQueue(0) // takes nothing
+		})
+
+		// the first announcer can't be asked: the router doesn't keep trying, and asks the other one
+		peers[0].announce("a", "b")
+		time.Sleep(20 * time.Millisecond)
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			if n := gs.iasked[peers[0].ID()]; n != 2 {
+				t.Errorf("expected 1 attempt for each of the 2 messages, got %d in all", n)
+			}
+		})
+		peers[1].announce("a")
+		time.Sleep(20 * time.Millisecond)
+		if n := len(peers[1].requests("a")); n != 1 {
+			t.Errorf("expected 1 request to the other announcer, got %d", n)
+		}
+
+		// and the first one again at the next heartbeat
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[0].ID()] = queue })
+		time.Sleep(time.Second)
+		if n := len(peers[0].requests("b")); n == 0 {
+			t.Error("expected the dropped request to be sent after the next heartbeat")
+		}
+
+		peers[0].push("a", "b")
+
+		// when the router has another offer, it turns to that peer at once
+		peers[1].announce("c")
+		time.Sleep(20 * time.Millisecond)
+		peers[0].announce("c")
+		time.Sleep(20 * time.Millisecond)
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[0].ID()] = newRpcQueue(0) })
+		time.Sleep(testWindow)
+		if n := len(peers[1].requests("c")); n != 2 {
+			t.Errorf("expected 2 requests to the only announcer that can be asked, got %d", n)
+		}
+	})
+}
+
+func TestRequestLimitPerHeartbeat(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		params := requestParams()
+		params.IWantWindow = 10 * time.Second
+		params.MaxIHaveLength = 2
+		_, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(params))
+
+		mids := []string{"a", "b", "c"}
+		requested := func() (n int) {
+			for _, mid := range mids {
+				n += len(peers[0].requests(mid))
+			}
+			return n
+		}
+
+		peers[0].announce("a")
+		peers[0].announce("b", "c")
+		time.Sleep(20 * time.Millisecond)
+		if n := requested(); n != 2 {
+			t.Errorf("expected 2 requests within a heartbeat, got %d", n)
+		}
+		time.Sleep(time.Second)
+		if n := requested(); n != 3 {
+			t.Errorf("expected the last request after the next heartbeat, got %d requests", n)
+		}
+	})
+}
+
+// What allowed a request when the message was announced may have changed when the window ends.
+func TestRetryChecksAgain(t *testing.T) {
+	for name, change := range map[string]func(gs *GossipSubRouter, p peer.ID){
+		"topic left":    func(gs *GossipSubRouter, _ peer.ID) { gs.Leave("test") },
+		"score too low": func(gs *GossipSubRouter, _ peer.ID) { gs.gossipThreshold = 1 },
+		"message seen":  func(gs *GossipSubRouter, _ peer.ID) { gs.p.markSeen("msg") },
+		"offer too old": func(gs *GossipSubRouter, _ peer.ID) { gs.params.OfferTTL = testWindow / 2 },
+		"peer filtered": func(gs *GossipSubRouter, _ peer.ID) {
+			gs.p.peerFilter = func(peer.ID, string) bool { return false }
+		},
+		"no stream":       func(gs *GossipSubRouter, p peer.ID) { delete(gs.peers, p) },
+		"nothing changed": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ps, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(requestParams()))
+
+				peers[0].announce("msg")
+				time.Sleep(20 * time.Millisecond)
+				expected := 2
+				if change != nil {
+					withGSRouter(ps, func(gs *GossipSubRouter) { change(gs, peers[0].ID()) })
+					expected = 1
+				}
+				time.Sleep(testWindow)
+				if n := len(peers[0].requests("msg")); n != expected {
+					t.Errorf("expected %d requests, got %d", expected, n)
+				}
+			})
+		})
+	}
+}
+
+func TestRetriesToOnePeerShareAnRPC(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+
+		mids := []string{"a", "b", "c"}
+		for _, p := range peers {
+			p.announce(mids...)
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(testWindow)
+
+		for _, p := range peers {
+			p.mu.Lock()
+			rpcs := 0
+			for _, rpc := range p.received {
+				if len(rpc.GetControl().GetIwant()) > 0 {
+					rpcs++
+				}
+			}
+			p.mu.Unlock()
+			if rpcs != 1 {
+				t.Errorf("expected all requests to a peer in 1 RPC, got %d", rpcs)
+			}
+			for _, mid := range mids {
+				if n := len(p.requests(mid)); n != 1 {
+					t.Errorf("expected 1 request for message %s, got %d", mid, n)
+				}
+			}
+		}
+	})
+}
+
+// A peer breaks its promise to answer only if the request has been sent to it.
+func TestRequestPromise(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()), WithPeerScore(
+			&PeerScoreParams{AppSpecificScore: func(peer.ID) float64 { return 0 }, DecayInterval: time.Second, DecayToZero: 0.01},
+			&PeerScoreThresholds{GossipThreshold: -1, PublishThreshold: -2, GraylistThreshold: -3}))
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[0].ID()] = newRpcQueue(0) }) // takes nothing
+
+		peers[0].announce("msg")
+		time.Sleep(20 * time.Millisecond)
+		peers[1].announce("msg")
+		time.Sleep(20 * time.Millisecond)
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			gs.gossipTracer.Lock()
+			defer gs.gossipTracer.Unlock()
+			for i, expected := range []int{0, 1} {
+				if n := len(gs.gossipTracer.peerPromises[peers[i].ID()]); n != expected {
+					t.Errorf("expected %d promises of peer %d, got %d", expected, i, n)
+				}
+			}
+		})
+	})
+}
+
+// Two topics can have a message with the same ID.
+func TestOffersInTwoTopics(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+		if _, err := ps.Subscribe("other"); err != nil {
+			t.Fatal(err)
+		}
+
+		peers[0].announce("msg")
+		time.Sleep(20 * time.Millisecond)
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.Leave("test") })
+		peers[1].topic = "other"
+		peers[1].announce("msg")
+		time.Sleep(testWindow)
+		if n := len(peers[1].requests("msg")); n != 1 {
+			t.Errorf("expected 1 request in the topic that the router is still in, got %d", n)
+		}
+
+		// the first peer now announces the message in that topic too
+		peers[0].topic = "other"
+		peers[0].announce("msg")
+		time.Sleep(testWindow)
+		if n := len(peers[0].requests("msg")); n != 2 {
+			t.Errorf("expected another request to the first peer, got %d in all", n)
+		}
+	})
+}
+
+func TestOfferLimits(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		params := requestParams()
+		params.MaxOffersPerPeer = 2
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params))
+
+		offers := func() (n int) {
+			withGSRouter(ps, func(gs *GossipSubRouter) {
+				gs.requests.Lock()
+				defer gs.requests.Unlock()
+				for _, m := range gs.requests.messages {
+					n += len(m.offers)
+				}
+				counted := 0
+				for _, c := range gs.requests.offers {
+					counted += c
+				}
+				if counted != n {
+					t.Errorf("counted %d offers of the peers, but %d are stored", counted, n)
+				}
+			})
+			return n
+		}
+
+		peers[0].announce("a", "b", "c")
+		peers[1].announce("d")
+		time.Sleep(20 * time.Millisecond)
+		if n := offers(); n != 3 {
+			t.Errorf("expected 2 offers of the first peer and 1 of the second, got %d", n)
+		}
+
+		// a message that arrives makes room for another offer
+		peers[1].push("a", "b")
+		time.Sleep(20 * time.Millisecond)
+		if n := offers(); n != 1 {
+			t.Errorf("expected no offers of the messages that arrived, got %d in all", n)
+		}
+
+		// an offer expires HistoryLength heartbeats after the last announcement, as OfferTTL is longer
+		ttl := time.Duration(params.HistoryLength) * params.HeartbeatInterval
+		time.Sleep(ttl / 2)
+		peers[1].announce("d")
+		time.Sleep(ttl/2 + params.HeartbeatInterval)
+		if n := offers(); n != 1 {
+			t.Errorf("expected the renewed offer to be stored, got %d", n)
+		}
+		time.Sleep(ttl)
+		if n := offers(); n != 0 {
+			t.Errorf("expected all offers to expire, got %d", n)
+		}
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			gs.requests.Lock()
+			defer gs.requests.Unlock()
+			if n := len(gs.requests.messages); n != 0 {
+				t.Errorf("expected the messages without offers to be forgotten, got %d", n)
+			}
+		})
+	})
+}
+
+// A network in which some nodes are in nobody's mesh gets every message to everyone, and nobody gets
+// the answers of several peers.
+func TestRequestsInNetwork(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		const nodes, outside, messages = 20, 5, 20
+
+		hosts := getDefaultHosts(t, nodes)
+		var subs []*Subscription
+		var psubs []*PubSub
+		received := make([]int, nodes) // full copies, written by the event loop of each node
+		for i, h := range hosts {
+			params := requestParams()
+			if i < outside {
+				// these nodes only pull
+				params.D, params.Dlo, params.Dhi, params.Dout, params.Dscore = 0, 0, 0, 0, 0
+			}
+			tracer := &mockRawTracer{onRecvRPC: func(rpc *RPC) { received[i] += len(rpc.Publish) }}
+			ps := getGossipsub(ctx, h, WithGossipSubParams(params), WithRawTracer(tracer))
+			sub, err := ps.Subscribe("test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			psubs, subs = append(psubs, ps), append(subs, sub)
+		}
+		connectAll(t, hosts)
+		time.Sleep(2 * time.Second)
+		for i := range outside {
+			withGSRouter(psubs[i], func(gs *GossipSubRouter) {
+				if n := len(gs.mesh["test"]); n != 0 {
+					t.Errorf("expected node %d to have no mesh, got %d peers", i, n)
+				}
+			})
+		}
+
+		for i := range messages {
+			data := fmt.Appendf(nil, "message %d", i)
+			if err := psubs[outside+i%(nodes-outside)].Publish("test", data); err != nil {
+				t.Fatal(err)
+			}
+			for _, sub := range subs {
+				assertReceive(t, sub, data)
+			}
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		for i := range outside {
+			if received[i] != messages {
+				t.Errorf("expected node %d to get %d copies, got %d", i, messages, received[i])
+			}
+		}
+	})
+}
