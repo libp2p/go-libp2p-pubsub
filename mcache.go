@@ -53,9 +53,16 @@ type CacheEntry struct {
 }
 
 func (mc *MessageCache) Put(msg *Message) {
+	mid := mc.hold(msg)
+	mc.history[0] = append(mc.history[0], CacheEntry{mid: mid, topic: msg.GetTopic()})
+}
+
+// hold adds a message that can be requested, but that isn't advertised yet and doesn't expire. A later
+// Put starts its time in the cache. It returns the message's ID.
+func (mc *MessageCache) hold(msg *Message) string {
 	mid := mc.msgID(msg)
 	mc.msgs[mid] = msg
-	mc.history[0] = append(mc.history[0], CacheEntry{mid: mid, topic: msg.GetTopic()})
+	return mid
 }
 
 func (mc *MessageCache) Get(mid string) (*Message, bool) {

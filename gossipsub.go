@@ -135,6 +135,12 @@ type GossipSubParams struct {
 	// avoid a runtime panic.
 	HistoryGossip int
 
+	// OwnGossipWait is the largest number of heartbeats at which a message that the router has published
+	// itself, in a topic that it has joined, is left out of the gossip while its pushes wait in the send
+	// queues. An IHAVE or IDONTWANT for the message ends the wait early. The message can be requested in
+	// the meantime. Zero disables the wait.
+	OwnGossipWait int
+
 	// Dlazy affects how many peers we will emit gossip to at each heartbeat.
 	// We will send gossip to at least Dlazy peers outside our mesh. The actual
 	// number may be more, depending on GossipFactor and how many peers we're
@@ -643,6 +649,7 @@ type GossipSubRouter struct {
 	tracer       *pubsubTracer
 	score        *peerScore
 	gossipTracer *gossipTracer
+	ownMessages  *ownMessages // nil if OwnGossipWait is zero
 	tagTracer    *tagTracer
 	gate         *peerGater
 
@@ -695,6 +702,11 @@ func (gs *GossipSubRouter) Protocols() []protocol.ID {
 func (gs *GossipSubRouter) Attach(p *PubSub) {
 	gs.p = p
 	gs.logger = p.logger
+	if gs.params.OwnGossipWait > 0 {
+		gs.ownMessages = newOwnMessages(gs)
+		_ = WithRawTracer(gs.ownMessages)(p) // never fails
+	}
+
 	gs.tracer = p.tracer
 
 	// start the scoring
@@ -1004,6 +1016,7 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 				break checkIwantMsgsLoop
 			}
 
+			gs.ownMessages.shown(mid)
 			if gs.p.seenMessage(mid) {
 				continue
 			}
@@ -1282,6 +1295,7 @@ mainIDWLoop:
 				}
 			}
 			unwanted[computeChecksum(mid)] = gs.params.IDontWantMessageTTL
+			gs.ownMessages.shown(mid)
 		}
 	}
 }
@@ -1410,10 +1424,16 @@ func (gs *GossipSubRouter) Publish(msg *Message) {
 
 func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 	return func(yield func(peer.ID, *RPC) bool) {
-		gs.mcache.Put(msg)
-
 		from := msg.ReceivedFrom
 		topic := msg.GetTopic()
+
+		var own *ownMessage
+		_, joined := gs.mesh[topic]
+		if gs.ownMessages != nil && from == gs.p.host.ID() && joined {
+			own = gs.ownMessages.hold(msg)
+		} else {
+			gs.mcache.Put(msg)
+		}
 
 		tosend := make(map[peer.ID]struct{})
 
@@ -1474,6 +1494,9 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 				continue
 			}
 
+			if own != nil {
+				gs.ownMessages.push(own, out, pid)
+			}
 			if !yield(pid, out) {
 				return
 			}
@@ -1763,6 +1786,9 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// apply IWANT request penalties
 	gs.applyIwantPenalties()
+
+	// let the own messages that have waited long enough into this heartbeat's gossip
+	gs.ownMessages.release()
 
 	// ensure direct peers are connected
 	gs.directConnect()
