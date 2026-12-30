@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"slices"
 	"sort"
@@ -146,6 +147,12 @@ type GossipSubParams struct {
 	// Dlazy, whichever is greater.
 	GossipFactor float64
 
+	// GossipSteps is the largest number of steps in which the router sends the gossip of a heartbeat,
+	// spread evenly until the next heartbeat. Each step sends the gossip for some of the peers. Zero and
+	// one send all gossip at the heartbeat. More steps require HistoryGossip < HistoryLength. The gossip
+	// about partial messages isn't spread.
+	GossipSteps int
+
 	// GossipRetransmission controls how many times we will allow a peer to request
 	// the same message id through IWANT gossip before we start ignoring them. This is designed
 	// to prevent peers from spamming us with requests and wasting our resources.
@@ -253,6 +260,11 @@ type GossipSubParams struct {
 func (params *GossipSubParams) validate() error {
 	if !(params.HistoryGossip <= params.HistoryLength) {
 		return fmt.Errorf("param HistoryGossip=%d must be less than or equal to HistoryLength=%d", params.HistoryGossip, params.HistoryLength)
+	}
+
+	if params.GossipSteps > 1 && params.HistoryGossip >= params.HistoryLength {
+		// the steps come after the heartbeat's Shift, which removes the oldest messages from the cache
+		return fmt.Errorf("param HistoryGossip=%d must be less than HistoryLength=%d with GossipSteps=%d", params.HistoryGossip, params.HistoryLength, params.GossipSteps)
 	}
 
 	if !(params.Dscore <= params.Dhi) {
@@ -619,6 +631,7 @@ type GossipSubRouter struct {
 	fanout       map[string]map[peer.ID]struct{}  // topic fanout
 	lastpub      map[string]int64                 // last publish time for fanout topics
 	gossip       map[peer.ID][]*pb.ControlIHave   // pending gossip
+	laterGossip  map[peer.ID][]*pb.ControlIHave   // gossip of the last heartbeat that is sent in steps
 	control      map[peer.ID]*pb.ControlMessage   // pending control messages
 	peerhave     map[peer.ID]int                  // number of IHAVEs received from peer in the last heartbeat
 	peerdontwant map[peer.ID]int                  // number of IDONTWANTs received from peer in the last heartbeat
@@ -838,6 +851,7 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 		delete(peers, p)
 	}
 	delete(gs.gossip, p)
+	delete(gs.laterGossip, p)
 	delete(gs.control, p)
 	delete(gs.outbound, p)
 	delete(gs.unwanted, p)
@@ -1706,6 +1720,16 @@ func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bo
 	gs.tracer.SendRPC(rpc, p)
 }
 
+// runAfter runs f on the event loop after d.
+func (gs *GossipSubRouter) runAfter(d time.Duration, f func()) {
+	time.AfterFunc(d, func() {
+		select {
+		case gs.p.eval <- f:
+		case <-gs.p.ctx.Done():
+		}
+	})
+}
+
 func (gs *GossipSubRouter) heartbeatTimer() {
 	select {
 	case <-time.After(gs.params.HeartbeatInitialDelay):
@@ -1747,6 +1771,7 @@ func (gs *GossipSubRouter) heartbeat() {
 	}()
 
 	gs.heartbeatTicks++
+	gs.laterGossip = make(map[peer.ID][]*pb.ControlIHave) // the steps of the last heartbeat are over
 
 	tograft := make(map[peer.ID][]string)
 	toprune := make(map[peer.ID][]string)
@@ -1991,6 +2016,10 @@ func (gs *GossipSubRouter) heartbeat() {
 		gs.emitGossip(topic, peers)
 	}
 
+	if gs.params.GossipSteps > 1 {
+		gs.spreadGossip()
+	}
+
 	// send coalesced GRAFT/PRUNE messages (will piggyback gossip)
 	gs.sendGraftPrune(tograft, toprune, noPX)
 
@@ -2229,10 +2258,37 @@ func (gs *GossipSubRouter) flush() {
 	}
 }
 
+// spreadGossip sends the gossip of a heartbeat in steps until the next one. The gossip for a peer goes
+// out in one step, because a peer handles the IHAVEs of only so many RPCs per heartbeat.
+func (gs *GossipSubRouter) spreadGossip() {
+	peers := slices.Collect(maps.Keys(gs.laterGossip))
+	shufflePeers(peers)
+
+	ticks := gs.heartbeatTicks
+	steps := min(gs.params.GossipSteps, len(peers))
+	for step := range steps {
+		batch := peers[step*len(peers)/steps : (step+1)*len(peers)/steps]
+		delay := time.Duration(step) * gs.params.HeartbeatInterval / time.Duration(steps)
+		gs.runAfter(delay, func() {
+			if gs.heartbeatTicks != ticks {
+				return // the step is late, and some of the messages may have left the cache
+			}
+			for _, p := range batch {
+				// not to a peer that is gone, or whose requests would be ignored
+				if ihave, ok := gs.laterGossip[p]; ok && gs.score.Score(p) >= gs.gossipThreshold {
+					gs.sendRPC(p, rpcWithControl(nil, ihave, nil, nil, nil, nil), false)
+				}
+			}
+		})
+	}
+}
+
 func (gs *GossipSubRouter) enqueueGossip(p peer.ID, ihave *pb.ControlIHave) {
-	gossip := gs.gossip[p]
-	gossip = append(gossip, ihave)
-	gs.gossip[p] = gossip
+	gossip := gs.gossip
+	if gs.params.GossipSteps > 1 {
+		gossip = gs.laterGossip
+	}
+	gossip[p] = append(gossip[p], ihave)
 }
 
 func (gs *GossipSubRouter) piggybackGossip(p peer.ID, out *RPC, ihave []*pb.ControlIHave) {
