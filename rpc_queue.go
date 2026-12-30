@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"sync"
+
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 )
 
 var (
@@ -135,6 +139,43 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 	rpc := q.queue.Pop()
 	q.spaceAvailable.Signal()
 	return rpc, nil
+}
+
+// withdraw takes the requests (IWANT) for the messages out of the queue, and returns them. The router sends
+// its requests in RPCs of their own, and never as urgent ones. An RPC with other contents, which SendControl
+// can add, stays as it is. The others are replaced and not changed, because tracers have seen them.
+func (q *rpcQueue) withdraw(mids map[string]struct{}) (withdrawn []*RPC) {
+	q.queueMu.Lock()
+	defer q.queueMu.Unlock()
+
+	kept := q.queue.normal[:0]
+	for _, rpc := range q.queue.normal {
+		var keep, take []string
+		for _, iwant := range rpc.GetControl().GetIwant() {
+			for _, mid := range iwant.GetMessageIDs() {
+				if _, ok := mids[mid]; ok {
+					take = append(take, mid)
+				} else {
+					keep = append(keep, mid)
+				}
+			}
+		}
+		only := rpcWithControl(nil, nil, rpc.GetControl().GetIwant(), nil, nil, nil)
+		if len(take) == 0 || proto.Size(&rpc.RPC) != proto.Size(&only.RPC) {
+			kept = append(kept, rpc)
+			continue
+		}
+		withdrawn = append(withdrawn, rpcWithControl(nil, nil, []*pb.ControlIWant{{MessageIDs: take}}, nil, nil, nil))
+		if len(keep) > 0 {
+			kept = append(kept, rpcWithControl(nil, nil, []*pb.ControlIWant{{MessageIDs: keep}}, nil, nil, nil))
+		}
+	}
+	clear(q.queue.normal[len(kept):])
+	q.queue.normal = kept
+	if len(withdrawn) > 0 {
+		q.spaceAvailable.Broadcast()
+	}
+	return withdrawn
 }
 
 func (q *rpcQueue) Close() {

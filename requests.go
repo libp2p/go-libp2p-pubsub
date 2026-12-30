@@ -26,16 +26,17 @@ type requestTracker struct {
 	messages map[string]*neededMessage
 	// number of offers stored for each peer
 	offers map[peer.ID]int
-	// peers whose full send queue dropped a request since the last heartbeat
+	// peers whose send queue was full, or too slow for a request, since the last heartbeat
 	full map[peer.ID]struct{}
 }
 
 type neededMessage struct {
 	offers map[peer.ID]*offer
 
-	// The last request: the peer that it went to, and when its window ends. The window starts once the
-	// request is sent, so windowEnd is zero while the request waits in the send queue.
+	// The last request: the peer that it went to, when it was queued, and when its window ends. The
+	// window starts once the request is sent, so windowEnd is zero while it waits in the send queue.
 	asked     peer.ID
+	queued    time.Time
 	windowEnd time.Time
 
 	// the copies that have arrived and whose validation isn't over
@@ -160,7 +161,60 @@ func (gs *GossipSubRouter) requestMessages(mids []string) {
 	for p, mids := range requests {
 		iwant := []*pb.ControlIWant{{MessageIDs: mids}}
 		gs.sendRPC(p, rpcWithControl(nil, nil, iwant, nil, nil, nil), false)
+		gs.withdrawAfterTimeout(p, mids)
 	}
+}
+
+// withdrawAfterTimeout calls withdrawRequests after the RequestQueueTimeout, if there is one.
+func (gs *GossipSubRouter) withdrawAfterTimeout(p peer.ID, mids []string) {
+	if gs.params.RequestQueueTimeout > 0 && len(mids) > 0 {
+		gs.runAfter(gs.params.RequestQueueTimeout, func() { gs.withdrawRequests(p, mids) })
+	}
+}
+
+// withdrawRequests takes the stuck requests for the messages out of p's send queue. It drops them as a
+// full queue would, so the requestTracker turns to the other offers. Only called from the event loop.
+func (gs *GossipSubRouter) withdrawRequests(p peer.ID, mids []string) {
+	stuck, waiting := gs.requests.stuck(p, mids)
+	if q, ok := gs.p.peers[p]; ok && len(stuck) > 0 {
+		for _, rpc := range q.withdraw(stuck) {
+			gs.doDropRPC(rpc, p, "requests waited too long in the queue")
+		}
+	}
+	gs.withdrawAfterTimeout(p, waiting)
+}
+
+// stuck looks at the messages whose request to p has waited in the send queue for the timeout. It returns
+// those that another peer can be asked for, or whose offer is too old, and those whose request waits on.
+// While a copy is on its way through validation, the router asks nobody.
+func (rt *requestTracker) stuck(p peer.ID, mids []string) (stuck map[string]struct{}, waiting []string) {
+	rt.Lock()
+	defer rt.Unlock()
+
+	now := time.Now()
+	stuck = make(map[string]struct{})
+	for _, mid := range mids {
+		m, ok := rt.messages[mid]
+		if !ok || m.asked != p || !m.windowEnd.IsZero() || now.Sub(m.queued) < rt.gs.params.RequestQueueTimeout {
+			continue // sent, dropped, or queued again since, with a timeout of its own
+		}
+		o, offered := m.offers[p]
+		withdraw := !offered || now.Sub(o.announced) >= rt.offerTTL()
+		if !withdraw && len(m.copies) == 0 {
+			for other, o := range m.offers {
+				if other != p && !rt.ignores(other, m, now) && rt.usable(other, o, now) {
+					withdraw = true
+					break
+				}
+			}
+		}
+		if withdraw {
+			stuck[mid] = struct{}{}
+		} else {
+			waiting = append(waiting, mid)
+		}
+	}
+	return stuck, waiting
 }
 
 // next chooses the peer that the message is requested from now, and records the request. It returns
@@ -193,22 +247,27 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 	})
 
 	for _, p := range peers {
-		o := m.offers[p]
-		_, joined := gs.mesh[o.topic]
-		_, connected := gs.peers[p] // false while the outbound stream isn't open yet
-		_, full := rt.full[p]
-		if !joined || !connected || full || !gs.p.peerFilter(p, o.topic) ||
-			now.Sub(o.announced) >= rt.offerTTL() ||
-			o.requests >= gs.params.GossipRetransmission || // the peer would ignore the request
-			gs.iasked[p] >= gs.params.MaxIHaveLength ||
-			gs.score.Score(p) < gs.gossipThreshold {
+		if !rt.usable(p, m.offers[p], now) {
 			continue
 		}
 		gs.iasked[p]++
-		m.asked, m.windowEnd, m.arrived = p, time.Time{}, false
+		m.asked, m.queued, m.windowEnd, m.arrived = p, now, time.Time{}, false
 		return p, true
 	}
 	return "", false
+}
+
+// usable returns whether the message can be requested from p now.
+func (rt *requestTracker) usable(p peer.ID, o *offer, now time.Time) bool {
+	gs := rt.gs
+	_, joined := gs.mesh[o.topic]
+	_, connected := gs.peers[p] // false while the outbound stream isn't open yet
+	_, full := rt.full[p]
+	return joined && connected && !full && gs.p.peerFilter(p, o.topic) &&
+		now.Sub(o.announced) < rt.offerTTL() &&
+		o.requests < gs.params.GossipRetransmission && // the peer ignores further requests
+		gs.iasked[p] < gs.params.MaxIHaveLength &&
+		gs.score.Score(p) >= gs.gossipThreshold
 }
 
 // expireOffers drops the old offers, and returns the messages that are left and for which no request is

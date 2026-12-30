@@ -273,6 +273,13 @@ type GossipSubParams struct {
 	// IWantFollowupTime. If the window is zero, the router stores no announcements.
 	IWantWindow time.Duration
 
+	// RequestQueueTimeout is the time after which the router looks at a request (IWANT) that still waits
+	// in a peer's send queue, and then again after each further timeout. It takes the request out if it
+	// can ask another peer for the message, or if the offer that the request answers is too old. Behind
+	// a large message on a slow uplink a request can wait for seconds, and its window hasn't started
+	// yet. Used only with an IWantWindow. If it is zero, a request waits until it is sent.
+	RequestQueueTimeout time.Duration
+
 	// OfferTTL is the longest time that the router stores an announcement after it has last received
 	// it. HistoryLength heartbeats are a limit, too, because a peer with the same parameters has dropped
 	// the message from its cache by then. Used only with an IWantWindow.
@@ -303,6 +310,10 @@ func (params *GossipSubParams) validate() error {
 
 	if params.IWantWindow < 0 {
 		return fmt.Errorf("param IWantWindow=%s must not be negative", params.IWantWindow)
+	}
+
+	if params.RequestQueueTimeout < 0 {
+		return fmt.Errorf("param RequestQueueTimeout=%s must not be negative", params.RequestQueueTimeout)
 	}
 
 	if params.IWantWindow > 0 && (params.OfferTTL <= 0 || params.MaxOffersPerPeer <= 0) {

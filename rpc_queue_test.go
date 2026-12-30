@@ -2,8 +2,12 @@ package pubsub
 
 import (
 	"context"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 )
 
 func TestNewRpcQueue(t *testing.T) {
@@ -251,6 +255,69 @@ func TestRpcQueueCancelPop(t *testing.T) {
 		_, err := q.Pop(ctx)
 		if err != ErrQueueCancelled {
 			t.Fatalf("rpc queue Pop returns wrong error when it's cancelled")
+		}
+	})
+}
+
+// queuedRequests returns the message IDs that the RPCs in the queue request, in their order.
+func queuedRequests(q *rpcQueue) (mids []string) {
+	q.queueMu.Lock()
+	defer q.queueMu.Unlock()
+	for _, rpc := range q.queue.normal {
+		for _, iwant := range rpc.GetControl().GetIwant() {
+			mids = append(mids, iwant.GetMessageIDs()...)
+		}
+	}
+	return mids
+}
+
+func TestRpcQueueWithdraw(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		request := func(mids ...string) *RPC {
+			return rpcWithControl(nil, nil, []*pb.ControlIWant{{MessageIDs: mids}}, nil, nil, nil)
+		}
+		topic := "test"
+		message := rpcWithControl([]*pb.Message{{Topic: &topic, Data: []byte("a")}}, nil, nil, nil, nil, nil)
+		some := request("a", "b", "c")
+		mixed := request("a")
+		mixed.Publish = message.Publish
+		q := newRpcQueue(5)
+		for _, rpc := range []*RPC{message, request("a"), some, mixed, request("d")} {
+			if err := q.Push(rpc, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pushed := false
+		go func() {
+			pushed = q.Push(request("e"), true) == nil // waits for space
+		}()
+		synctest.Wait()
+
+		var withdrawn []string
+		for _, rpc := range q.withdraw(map[string]struct{}{"a": {}, "c": {}, "x": {}}) {
+			withdrawn = append(withdrawn, rpc.Control.Iwant[0].MessageIDs...)
+		}
+		if expected := []string{"a", "a", "c"}; !slices.Equal(withdrawn, expected) {
+			t.Errorf("expected to withdraw %v, got %v", expected, withdrawn)
+		}
+		synctest.Wait()
+		if !pushed {
+			t.Error("expected the waiting push to get the free space")
+		}
+		if left, expected := queuedRequests(q), []string{"b", "a", "d", "e"}; !slices.Equal(left, expected) {
+			t.Errorf("expected the requests for %v to stay, got %v", expected, left)
+		}
+		if n := q.queue.Len(); n != 5 {
+			t.Errorf("expected 5 RPCs in the queue, got %d", n)
+		}
+		if q.queue.normal[2] != mixed {
+			t.Error("expected the RPC with a message and a request to stay")
+		}
+		if rpc, err := q.Pop(context.Background()); err != nil || rpc != message {
+			t.Errorf("expected the message to stay first, got %v, error %v", rpc, err)
+		}
+		if mids := some.Control.Iwant[0].MessageIDs; !slices.Equal(mids, []string{"a", "b", "c"}) {
+			t.Errorf("expected the RPC itself to stay as it was, got requests for %v", mids)
 		}
 	})
 }

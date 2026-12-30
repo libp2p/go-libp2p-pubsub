@@ -109,6 +109,13 @@ func (f *fakePeer) gotIDontWant(mid string) bool {
 	return false
 }
 
+// stopSending gives the peer a send queue that nothing is sent from.
+func (f *fakePeer) stopSending(ps *PubSub) *rpcQueue {
+	q := newRpcQueue(10)
+	withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[f.ID()] = q })
+	return q
+}
+
 // newNodeWithFakePeers returns a router that is subscribed to a topic and connected to n fake peers.
 // The ID of a message is its data.
 func newNodeWithFakePeers(ctx context.Context, t *testing.T, n int, opts ...Option) (*PubSub, []*fakePeer) {
@@ -142,9 +149,10 @@ func storedRequests(ps *PubSub) (n int) {
 
 func TestRequestParams(t *testing.T) {
 	for name, change := range map[string]func(params *GossipSubParams){
-		"OfferTTL":         func(params *GossipSubParams) { params.OfferTTL = 0 },
-		"MaxOffersPerPeer": func(params *GossipSubParams) { params.MaxOffersPerPeer = 0 },
-		"IWantWindow":      func(params *GossipSubParams) { params.IWantWindow = -1 },
+		"OfferTTL":            func(params *GossipSubParams) { params.OfferTTL = 0 },
+		"MaxOffersPerPeer":    func(params *GossipSubParams) { params.MaxOffersPerPeer = 0 },
+		"IWantWindow":         func(params *GossipSubParams) { params.IWantWindow = -1 },
+		"RequestQueueTimeout": func(params *GossipSubParams) { params.RequestQueueTimeout = -1 },
 	} {
 		params := requestParams()
 		change(&params)
@@ -257,7 +265,9 @@ func TestRequestAfterDisconnect(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+		params := requestParams()
+		params.RequestQueueTimeout = testWindow // it ends when the peers are gone
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params))
 
 		peers[0].announce("msg")
 		time.Sleep(20 * time.Millisecond)
@@ -294,10 +304,7 @@ func TestRequestWaitsInSendQueue(t *testing.T) {
 		defer cancel()
 		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
 
-		// nothing takes the RPCs out of this queue
-		stuck := newRpcQueue(10)
-		withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[0].ID()] = stuck })
-
+		peers[0].stopSending(ps)
 		peers[0].announce("msg")
 		time.Sleep(20 * time.Millisecond)
 		peers[1].announce("msg")
@@ -353,6 +360,169 @@ func TestRequestDroppedByFullSendQueue(t *testing.T) {
 		time.Sleep(testWindow)
 		if n := len(peers[1].requests("c")); n != 2 {
 			t.Errorf("expected 2 requests to the only announcer that can be asked, got %d", n)
+		}
+	})
+}
+
+// A request that waits in the send queue goes to another peer after the timeout, and not to both.
+func TestWithdrawStuckRequest(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name  string
+		other time.Duration // when the second peer announces the message
+		asked time.Duration // when it is asked
+	}{
+		{"offered before the timeout", 100 * time.Millisecond, timeout},
+		{"offered after the timeout", 300 * time.Millisecond, 2 * timeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				params := requestParams()
+				params.RequestQueueTimeout = timeout
+				ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params))
+				q := peers[0].stopSending(ps)
+
+				start := time.Now()
+				peers[0].announce("msg", "only here")
+				time.Sleep(tc.other)
+				if mids := queuedRequests(q); len(mids) != 2 {
+					t.Fatalf("expected 2 requests in the queue, got %v", mids)
+				}
+				peers[1].announce("msg")
+				time.Sleep(5*timeout/2 - tc.other) // the window of the second peer is still open
+
+				times := peers[1].requests("msg")
+				if len(times) != 1 {
+					t.Fatalf("expected 1 request to the second peer, got %d", len(times))
+				}
+				if d := times[0].Sub(start); d < tc.asked || d > tc.asked+20*time.Millisecond {
+					t.Errorf("expected the request after %s, got %s", tc.asked, d)
+				}
+				if mids := queuedRequests(q); !slices.Equal(mids, []string{"only here"}) {
+					t.Errorf("expected only the request without another offer in the queue, got %v", mids)
+				}
+
+				peers[1].push("only here")
+				time.Sleep(2 * timeout) // the next timeout finds nothing to request
+			})
+		})
+	}
+}
+
+// A request keeps its place in the send queue as long as the router can't ask the other peer.
+func TestStuckRequestStays(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	msg := &Message{Message: &pb.Message{Topic: proto.String("test"), Data: []byte("msg")}}
+	for name, tc := range map[string]struct {
+		before, after func(gs *GossipSubRouter, other peer.ID)
+	}{
+		"limit of requests reached": {
+			before: func(gs *GossipSubRouter, other peer.ID) { gs.iasked[other] = gs.params.MaxIHaveLength },
+			after:  func(gs *GossipSubRouter, other peer.ID) { delete(gs.iasked, other) },
+		},
+		"other got an IDONTWANT": {
+			before: func(gs *GossipSubRouter, other peer.ID) {
+				gs.requests.messages["msg"].declined = map[peer.ID]time.Time{other: time.Now()}
+			},
+			after: func(gs *GossipSubRouter, _ peer.ID) { gs.requests.messages["msg"].declined = nil },
+		},
+		"copy in validation": {
+			before: func(gs *GossipSubRouter, _ peer.ID) { gs.requests.arrived([]*Message{msg}) },
+			after:  func(gs *GossipSubRouter, _ peer.ID) { gs.requests.RejectMessage(msg, RejectValidationThrottled) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				params := requestParams()
+				params.RequestQueueTimeout = timeout
+				ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params))
+				q := peers[0].stopSending(ps)
+
+				peers[0].announce("msg")
+				time.Sleep(timeout / 4)
+				peers[1].announce("msg")
+				time.Sleep(timeout / 4)
+				withGSRouter(ps, func(gs *GossipSubRouter) { tc.before(gs, peers[1].ID()) })
+				time.Sleep(2 * timeout)
+				if mids := queuedRequests(q); len(mids) != 1 {
+					t.Errorf("expected the request to stay in the queue, got %v", mids)
+				}
+
+				withGSRouter(ps, func(gs *GossipSubRouter) { tc.after(gs, peers[1].ID()) })
+				time.Sleep(3 * timeout / 4)
+				if n := len(peers[1].requests("msg")); n != 1 {
+					t.Errorf("expected 1 request to the other peer after the next timeout, got %d", n)
+				}
+			})
+		})
+	}
+}
+
+// A request that waits until its offer is too old isn't sent any more.
+func TestWithdrawLateRequest(t *testing.T) {
+	for name, ttl := range map[string]time.Duration{
+		"offer dropped by a heartbeat": 850 * time.Millisecond, // the next one comes after 900 ms
+		"offer too old":                time.Second,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				params := requestParams()
+				params.RequestQueueTimeout = 200 * time.Millisecond
+				params.OfferTTL = ttl
+				ps, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(params))
+				q := peers[0].stopSending(ps)
+
+				peers[0].announce("msg")
+				time.Sleep(950 * time.Millisecond)
+				if mids := queuedRequests(q); len(mids) != 1 {
+					t.Fatalf("expected the request to wait, got %v", mids)
+				}
+				time.Sleep(100 * time.Millisecond)
+				if mids := queuedRequests(q); len(mids) != 0 {
+					t.Errorf("expected no request in the queue, got %v", mids)
+				}
+				time.Sleep(time.Second)
+				if n := storedRequests(ps); n != 0 {
+					t.Errorf("expected nothing to be stored, got %d entries", n)
+				}
+			})
+		})
+	}
+}
+
+// The timeout counts from when the request was queued, not from an earlier request to the same peer.
+func TestWithdrawSecondRequest(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		const timeout = 3 * testWindow / 2
+		params := requestParams()
+		params.RequestQueueTimeout = timeout
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params))
+
+		start := time.Now()
+		peers[0].announce("msg") // the first request is sent at once
+		time.Sleep(20 * time.Millisecond)
+		q := peers[0].stopSending(ps)
+		time.Sleep(testWindow)
+		if n := len(queuedRequests(q)); n != 1 {
+			t.Fatalf("expected the second request to wait in the queue, got %d", n)
+		}
+		peers[1].announce("msg")
+		time.Sleep(timeout + 50*time.Millisecond)
+
+		times := peers[1].requests("msg")
+		if len(times) != 1 {
+			t.Fatalf("expected 1 request to the second peer, got %d", len(times))
+		}
+		if d := times[0].Sub(start); d < testWindow+timeout {
+			t.Errorf("expected the request after %s, got %s", testWindow+timeout, d)
 		}
 	})
 }
